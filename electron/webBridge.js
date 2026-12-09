@@ -19,9 +19,9 @@
  */
 
 const crypto = require("node:crypto");
+const { isServerMaintenance, MAINTENANCE_MESSAGE } = require("./serverMaintenance.js");
 const { WebSocketServer, WebSocket } = require("ws");
-const { IPC_HANDLERS } = require("./ipc.js");
-const { PUSH_SCOPE, allows, argsAllowed, scopeForChannel } = require("./webScopes.js");
+const { PUSH_SCOPE, allows, argsAllowed, scopeForChannel, narrowScopes } = require("./webScopes.js");
 
 const WS_PATH = "/ws";
 
@@ -124,10 +124,11 @@ function attachWebBridge(httpServer, opts) {
   const authorize = resolveAuthorize(opts);
   const limiter = opts.limiter || createAuthLimiter();
   const ctx = opts.ctx;
-  const handlers = opts.handlers || IPC_HANDLERS;
+  const handlers = opts.handlers || require("./ipc.js").IPC_HANDLERS;
   const path = opts.path || WS_PATH;
   const pingIntervalMs = opts.pingIntervalMs ?? 30000;
   const maxBufferedBytes = opts.maxBufferedBytes ?? 4 * 1024 * 1024;
+  const now = opts.now || Date.now;
 
   /** Authed socket → device. @type {Map<import("ws").WebSocket, { id: string, scopes?: string[] }>} */
   const authed = new Map();
@@ -155,6 +156,21 @@ function attachWebBridge(httpServer, opts) {
     const remote = (req && req.socket && req.socket.remoteAddress) || "unknown";
     let sawFirst = false;
     let isAuthed = false;
+    let credential = null;
+    let expiryTimer;
+    function expireAt(expiresAt) {
+      clearTimeout(expiryTimer);
+      if (!Number.isFinite(expiresAt)) return;
+      const remaining = expiresAt - now();
+      if (remaining <= 0) {
+        isAuthed = false;
+        authed.delete(ws);
+        ws.close(CLOSE_TOKEN_REJECTED, "Device session expired");
+        return;
+      }
+      expiryTimer = setTimeout(() => expireAt(expiresAt), Math.min(remaining, 2147483647));
+      expiryTimer.unref?.();
+    }
     /** @type {string[] | undefined} */
     let scopes;
     ws.isAlive = true;
@@ -188,6 +204,11 @@ function attachWebBridge(httpServer, opts) {
           ws.close(CLOSE_RATE_LIMITED, "Too many failed attempts");
           return;
         }
+        if ((msg.computerId && msg.computerId !== opts.computer?.computerId) ||
+            (msg.protocol !== undefined && msg.protocol !== 1)) {
+          ws.close(4409, "Computer identity or protocol mismatch");
+          return;
+        }
         const device = authorize(msg.token);
         if (!device) {
           limiter.fail(remote);
@@ -195,9 +216,11 @@ function attachWebBridge(httpServer, opts) {
           return;
         }
         isAuthed = true;
+        credential = msg.token;
         scopes = device.scopes;
         authed.set(ws, device);
-        sendJson(ws, { kind: "auth-ok" });
+        expireAt(device.expiresAt);
+        sendJson(ws, { kind: "auth-ok", deviceId: device.id, ...(opts.computer ? { computer: opts.computer } : {}) });
         return;
       }
 
@@ -212,11 +235,33 @@ function attachWebBridge(httpServer, opts) {
         return;
       }
 
+      if (msg?.kind === "auth-update") {
+        const prior = authed.get(ws), next = typeof msg.token === "string" ? authorize(msg.token) : null;
+        try {
+          if (!prior || !next || prior.id !== next.id || !opts.computer || msg.computerId !== opts.computer.computerId) throw new Error();
+          narrowScopes(prior.scopes, next.scopes);
+        } catch { limiter.fail(remote); ws.close(CLOSE_TOKEN_REJECTED, "Device credential replacement rejected"); return; }
+        credential = msg.token; scopes = next.scopes; authed.set(ws, next); expireAt(next.expiresAt);
+        sendJson(ws, { kind: "auth-updated", deviceId: next.id, computer: opts.computer });
+        return;
+      }
+
       if (!msg || msg.kind !== "invoke") return;
+      const current = credential && (opts.reauthorize ? opts.reauthorize(credential, authed.get(ws)) : authorize(credential));
+      if (!current) {
+        isAuthed = false;
+        authed.delete(ws);
+        ws.close(CLOSE_TOKEN_REJECTED, "Device session expired or revoked");
+        return;
+      }
+      scopes = current.scopes;
       const id = msg.id;
       const channel = msg.channel;
       const args = Array.isArray(msg.args) ? msg.args : [];
       try {
+        if (isServerMaintenance(ctx) && channel !== "app:status") {
+          throw new Error(MAINTENANCE_MESSAGE);
+        }
         if (typeof channel === "string" && channel.startsWith("simulator:")) {
           sendJson(ws, {
             kind: "reply",
@@ -238,7 +283,8 @@ function attachWebBridge(httpServer, opts) {
         }
         // Web has no solenta-media protocol; image handlers reply with
         // async data URLs instead of a custom-scheme src (issue #145).
-        const result = await fn({ ...ctx, serveDataUrls: true, transport: "web" }, ...args);
+        const result = await fn({ ...ctx, serveDataUrls: true, transport: "web",
+          cloudLocalAdmin: current.legacy === true && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote) }, ...args);
         const frame = JSON.stringify({ kind: "reply", id, result });
         if (ws.readyState !== WebSocket.OPEN) return;
         // A big reply (Teleport back, #1702) legitimately sits over the
@@ -254,6 +300,8 @@ function attachWebBridge(httpServer, opts) {
     });
 
     ws.on("close", () => {
+      clearTimeout(expiryTimer);
+      credential = null;
       authed.delete(ws);
     });
   });
@@ -270,6 +318,11 @@ function attachWebBridge(httpServer, opts) {
     const need = PUSH_SCOPE.get(channel) || "read";
     for (const [client, device] of authed) {
       if (client.readyState !== WebSocket.OPEN) continue;
+      if (Number.isFinite(device.expiresAt) && device.expiresAt <= now()) {
+        authed.delete(client);
+        client.close(CLOSE_TOKEN_REJECTED, "Device session expired");
+        continue;
+      }
       if (!allows(device.scopes, need)) continue;
       if (client.bulkReply) continue;
       if (client.bufferedAmount > maxBufferedBytes) {
@@ -287,7 +340,7 @@ function attachWebBridge(httpServer, opts) {
     for (const [client, device] of authed) {
       if (device.id !== deviceId) continue;
       authed.delete(client);
-      client.terminate();
+      client.close(CLOSE_TOKEN_REJECTED, "Device access revoked");
       n++;
     }
     return n;
