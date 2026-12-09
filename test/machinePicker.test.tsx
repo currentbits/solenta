@@ -142,6 +142,8 @@ describe("new thread: pick the computer it runs on (#1835)", () => {
       Object.assign(created, { projectId: "rp", host: BOX, providerInstance: "box-account" });
       return created;
     };
+    // Box is connected, so the moved draft's composer is not locked.
+    fake.api.app.setSidebarHosts = async () => [{ ...BOX, host: "box", remotePort: 4620, error: null }];
     const m = await boot(fake);
     try {
       await pickBox(m);
