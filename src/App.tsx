@@ -1,5 +1,7 @@
+import { pushSidebarHosts } from "./remoteHosts";
 import { captureComposerDraft, restoreComposerDraft } from "./composerSession";
 import { threadProjectMoveBlockReason } from "./threadActionMenu";
+import type { ProjectInfo } from "./shared/ipc";
 import type { MachineOption } from "./components/WorkspaceStrip";
 import {
   useCallback,
@@ -11,9 +13,11 @@ import {
   type CSSProperties,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { computerApi, liveComputerHost, useComputerContext } from "./coder/computerContext";
 import { useCoder } from "./useCoder";
 import { addPrCommentToDraft } from "./prCommentContext";
 import type { PrListViewProps } from "./components/PrListView";
+import { StarPromptToast } from "./components/StarPromptToast";
 import { isDevBuild } from "./coderApi";
 import { demoProviderLimits } from "./providerUsageDemo";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -155,6 +159,9 @@ const SignInTerminal = lazyNamed(() =>
 const OnboardingModal = lazyNamed(() =>
   import("./components/onboarding/OnboardingModal").then((m) => m.OnboardingModal),
 );
+const RunOnMachineSetup = lazyNamed(() =>
+  import("./components/RunOnMachineSetup").then((m) => m.RunOnMachineSetup),
+);
 const AddProjectPathModal = lazyNamed(() =>
   import("./components/AddProjectPathModal").then((m) => m.AddProjectPathModal),
 );
@@ -224,6 +231,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     projects,
     threads,
     providers,
+    computer,
+    localProviders,
     workflows,
     selectedThreadId,
     selectThread,
@@ -438,6 +447,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     setStayAwakeMode,
     testWebhook,
     refreshProviders,
+    refreshProviderModels,
+    refreshLocalProviders,
     projectById,
     searchMemory,
     recentMemory,
@@ -454,6 +465,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     fusionPlan,
     fusionSync,
     listMcpServers,
+    resolveMcpProposal,
     saveMcpServer,
     removeMcpServer,
     setMcpEnabled,
@@ -502,6 +514,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   const [changesOpen, setChangesOpen] = useState(false);
   const [changesNonce, setChangesNonce] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editRemoteSettings, setEditRemoteSettings] = useState(false);
+  const agentSettings = computer.settings;
   const [settingsPane, setSettingsPane] = useState<SettingsPane | null>(null);
   // Bumped on every Settings close so the Skills tab (mounted behind the
   // modal the whole time) reloads instead of showing what it had before an
@@ -561,6 +575,9 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     typeof window !== "undefined" &&
     !(window as unknown as { coder?: unknown }).coder;
   const [planboardProjectId, setPlanboardProjectId] = useState<string | null>(null);
+  const planboardOwner = projects.find(p => p.id === planboardProjectId) ?? projects[0];
+  const planboardComputer = useComputerContext(api, view === "planboard" ? liveComputerHost(planboardOwner?.host, sidebarHosts) : undefined, settings, localProviders);
+  const settingsComputer = view === "planboard" ? planboardComputer : computer;
   const [kanbanProjectId, setKanbanProjectId] = useState<string | null>(null);
   const [activityProjectId, setActivityProjectId] = useState<string | null>(null);
   const [usageControls, setUsageControls] = useState<UsageReportControls>({
@@ -573,10 +590,17 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     null,
   );
   const [workflowsOpen, setWorkflowsOpen] = useState(false);
+  const workflowSelection = useRef({ threadId: selectedThreadId, computer: computer.key });
+  workflowSelection.current = { threadId: selectedThreadId, computer: computer.key };
+  useEffect(() => {
+    setWorkflowsOpen(false);
+    setWorkflowDraft(null);
+  }, [computer.key]);
   const [distillError, setDistillError] = useState<string | null>(null);
   const [memoryDraft, setMemoryDraft] = useState<DistilledMemory | null>(null);
   const clearMemoryDraft = useCallback(() => setMemoryDraft(null), []);
   const [chipError, setChipError] = useState<string | null>(null);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
   /** Discarded queued follow-up, handed back to the composer draft (#364, #1212). */
   const [queuedDraftRestore, setQueuedDraftRestore] =
     useState<ComposerProps["restoreDraft"]>(null);
@@ -874,7 +898,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     // with the prompt pre-filled in the composer, never sent — a link must
     // not be able to start a run by itself. Reuses the same restoreDraft
     // path as a discarded queued follow-up (#364/#1212).
-    const offNewDraft = api.on("thread:newDraft", (payload) => {
+    const offNewDraft = isWebMode() ? () => {} : api.on("thread:newDraft", (payload) => {
       const prompt = payload?.prompt;
       if (typeof prompt !== "string" || !prompt) return;
       setView("thread");
@@ -968,6 +992,10 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
    * model are inherited for free by createThread (it reads the still-selected
    * draft); permission mode is not, so it is copied explicitly.
    */
+  // Stable for the memoized ThreadView. Save errors surface via settingsError.
+  const handleDontAskColdResume = useCallback(() => {
+    void saveSettings({ confirmColdClaudeResume: false }).catch(() => {});
+  }, [saveSettings]);
   const handleSendInBackground = useCallback(
     async (prompt: string, attachments?: AttachmentInfo[]) => {
       const draft = threadsRef.current.find((t) => t.id === selectedThreadId);
@@ -1114,12 +1142,12 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   projectsForMoveRef.current = projects;
 
   /**
-   * Run a draft on another machine (#1835), T3-style: the draft is recreated
+   * Run a draft on another machine (#1835): the draft is recreated
    * in that machine's copy of the repo, with its complete composer draft,
    * and the old draft is dropped. Threads never move once they have run.
    */
   const moveDraftToMachine = useCallback(
-    async (threadId: string, projectId: string) => {
+    async (threadId: string, projectId: string, ownerProject?: ProjectInfo) => {
       // Sidebar moves also reach this path, including threads that have run
       // without a worktree or CLI session. Check their actual history first.
       const source = await api.threads.peek(threadId, { limit: 1 });
@@ -1131,8 +1159,21 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       ) {
         throw new Error("Only an unstarted draft can move to another computer.");
       }
+      const [sourceRepo, destinationRepo] = await Promise.all([
+        api.git.repoInfo({ threadId }),
+        api.git.repoInfo({ projectId }),
+      ]);
+      if (!sourceRepo.ok || !sourceRepo.originIdentity || !destinationRepo.ok || !destinationRepo.originIdentity) {
+        throw new Error("Could not verify both repository origins. Configure origin on both checkouts and update Solenta on both computers, then retry.");
+      }
+      if (sourceRepo.originIdentity !== destinationRepo.originIdentity) {
+        throw new Error("Choose a checkout of the same repository, including its host and full group path. The original draft has been kept.");
+      }
       const saved = captureComposerDraft(threadId);
       const created = await createThread(draft.title || "New Thread", projectId, {
+        ownerProject,
+        inheritProvider: false,
+        orchestrate: false,
         worktree: Boolean(draft.pendingWorktree),
         baseBranch: draft.baseBranch ?? null,
       });
@@ -1140,6 +1181,9 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       restoreComposerDraft(created.id, saved);
       let deleted = false;
       try {
+        if (draft.pendingWorktree && draft.worktreeFromOrigin) {
+          await api.threads.setPendingWorktree({ threadId: created.id, worktree: true, fromOrigin: true });
+        }
         await api.threads.delete({ threadId });
         deleted = true;
         if (!await purgeThread(threadId)) throw new Error("Could not remove the original draft.");
@@ -1221,6 +1265,9 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
 
   const handleRegenerateOpenThread = useCallback(() => {
     if (!selectedThreadId) return;
+    // Same guard as the thread menu item: not while a turn is running.
+    const open = threadsRef.current.find((t) => t.id === selectedThreadId);
+    if (open?.status === "working") return;
     void regenerateTitle([selectedThreadId]);
   }, [regenerateTitle, selectedThreadId]);
 
@@ -1251,9 +1298,11 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     if (!selectedThreadId) return;
     void (async () => {
       try {
+        const owner = workflowSelection.current;
         const distilled = await api.runs.distill({
           threadId: selectedThreadId,
         });
+        if (workflowSelection.current.threadId !== owner.threadId || workflowSelection.current.computer !== owner.computer) return;
         setDistillError(null);
         setWorkflowDraft(distilled);
         setWorkflowsOpen(true);
@@ -1444,13 +1493,18 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     [selectedThreadId, forkThread],
   );
 
+  const dismissDropNotice = useCallback(() => setDropNotice(null), []);
   const dismissChipError = useCallback(() => {
     setChipError(null);
   }, []);
 
-  const handleModelPickerOpen = useCallback(() => {
-    void refreshProviders();
-  }, [refreshProviders]);
+  const handleModelPickerOpen = useCallback(
+    (providerId?: string) => {
+      void refreshProviders();
+      if (providerId) void refreshProviderModels(providerId);
+    },
+    [refreshProviders, refreshProviderModels],
+  );
 
 
   // Wrapped, not passed through: this one is bound straight to a button's
@@ -1568,21 +1622,26 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // ⌘⇧P / ⌘⇧A toggle pin and settle for the open thread (#1770). Both
-  // bindings use mod, so unlike plain-letter shortcuts they still fire while
+  // ⌘⇧P / ⌘⇧A toggle pin and settle for the open thread (#1770), ⌘⌥R
+  // regenerates its title. All bindings use mod, so unlike plain-letter shortcuts they still fire while
   // a text field is focused; only an open dialog blocks them.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || dialogOpen()) return;
       const pin = matchesBinding(e, "thread.togglePin");
       const settle = !pin && matchesBinding(e, "thread.toggleSettle");
-      if (!pin && !settle) return;
+      const retitle = !pin && !settle && matchesBinding(e, "thread.regenerateTitle");
+      if (!pin && !settle && !retitle) return;
       const threadId = selectedThreadId;
       const active = threadId
         ? threadsRef.current.find((t) => t.id === threadId)
         : undefined;
       if (!active) return;
       e.preventDefault();
+      if (retitle) {
+        handleRegenerateOpenThread();
+        return;
+      }
       if (pin) {
         handleSetPinned(active.id, !isPinned(active));
         return;
@@ -1599,7 +1658,13 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedThreadId, handleSetPinned, handleSetSettled, settings]);
+  }, [
+    selectedThreadId,
+    handleSetPinned,
+    handleSetSettled,
+    handleRegenerateOpenThread,
+    settings,
+  ]);
 
   // Close the center Changes panel when switching threads (old behavior).
   useEffect(() => {
@@ -1790,17 +1855,17 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
    */
   const handleToggleModelFavorite = useCallback(
     (providerId: string, modelId: string) => {
-      if (settings == null) return;
-      const all = settings?.providerModels ?? {};
+      if (agentSettings == null) return;
+      const all = agentSettings?.providerModels ?? {};
       const pref = all[providerId] ?? { favorites: [], custom: [] };
       const favorites = pref.favorites.includes(modelId)
         ? pref.favorites.filter((f) => f !== modelId)
         : [...pref.favorites, modelId];
       const next = { ...all, [providerId]: { ...pref, favorites } };
       if (favorites.length === 0 && pref.custom.length === 0) delete next[providerId];
-      void saveSettings({ providerModels: next });
+      void (computer.key ? computer.save : saveSettings)({ providerModels: next });
     },
-    [settings, saveSettings],
+    [agentSettings, computer.key, computer.save, saveSettings],
   );
   const closeSignInShell = useCallback(() => {
     setSignInShell(null);
@@ -1811,6 +1876,23 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     (visibleDetail && projectById.get(visibleDetail.thread.projectId)) ||
     (selectedProjectId ? projectById.get(selectedProjectId) : undefined) ||
     null;
+
+  const threadHost = selectedThreadId
+    ? threads.find((t) => t.id === selectedThreadId)?.host ?? visibleDetail?.thread.host ?? project?.host
+    : undefined;
+  const threadComputer = threadHost ? sidebarHosts.find((h) => h.key === threadHost.key ||
+    h.routes?.some((r) => r.key === threadHost.key) ||
+    (threadHost.computerId && h.computerId === threadHost.computerId)) ?? {
+      key: threadHost.key, label: threadHost.label, status: "offline" as const,
+      error: "This computer is not connected in this window.",
+    } : null;
+  const reconnectThreadComputer = async () => {
+    const id = selectedThreadId;
+    if (threadComputer?.status !== "online") {
+      await pushSidebarHosts((hosts) => api.app.setSidebarHosts(hosts), undefined, { throwOnError: true });
+    }
+    if (selectedThreadIdRef.current === id) retryDetail();
+  };
 
   const inspectorSummary =
     view === "thread" && selectedThreadId
@@ -1867,38 +1949,50 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     projects,
   });
 
-  /** Machines the open draft can run on: this one and connected computers with the same repo. */
+  const [machineSetup, setMachineSetup] = useState<{
+    threadId: string; source: ProjectInfo; target: MachineOption; cloneUrl: string;
+  } | null>(null);
+  const sidebarHostsRef = useRef(sidebarHosts);
+  sidebarHostsRef.current = sidebarHosts;
   const draftMachines = useMemo(() => {
     const cur = visibleDetail?.thread;
-    if (!cur) return [];
-    const here = projects.find((p) => p.id === cur.projectId);
-    const slug = here?.slug?.toLowerCase();
-    if (!here || !slug || here.scratch || here.remoteHost) return [];
-    const seen = new Set<string>();
+    const here = projects.find((p) => p.id === cur?.projectId);
+    if (!here || here.scratch || here.remoteHost) return [];
+    const hosts = new Map<string, { label: string; status: string }>();
+    hosts.set("", { label: HERE_LABEL, status: "online" });
+    for (const p of projects) if (p.host) hosts.set(p.host.key, p.host);
+    for (const h of sidebarHosts) hosts.set(h.key, h);
     const out: MachineOption[] = [];
-    for (const p of projects) {
-      if (p.scratch || p.remoteHost || p.slug?.toLowerCase() !== slug) continue;
-      const machine = p.host?.key ?? "";
-      if (seen.has(machine) && p.id !== cur.projectId) continue;
-      seen.add(machine);
-      const status = p.host ? sidebarHosts.find((h) => h.key === p.host!.key)?.status ?? p.host.status : "online";
-      out.push({
-        projectId: p.id,
-        label: p.host?.label ?? HERE_LABEL,
-        current: p.id === cur.projectId,
-        online: status === "online",
-      });
+    for (const [hostKey, host] of hosts) {
+      const matches = projects.filter((p) => !p.scratch && !p.remoteHost &&
+        (p.host?.key ?? "") === hostKey && p.slug?.toLowerCase() === here.slug?.toLowerCase());
+      if (!matches.length) out.push({ hostKey, label: host.label, current: false, online: host.status === "online" });
+      for (const p of matches) out.push({ projectId: p.id, hostKey, path: p.path,
+        label: host.label, current: p.id === cur?.projectId, online: host.status === "online" });
     }
-    return out.sort((a, b) => Number(b.label === HERE_LABEL) - Number(a.label === HERE_LABEL));
+    return out;
   }, [visibleDetail?.thread, projects, sidebarHosts]);
+  const setupDraftMachine = async (threadId: string, target: MachineOption) => {
+    const draft = await api.threads.peek(threadId, { limit: 1 });
+    const source = projectsForMoveRef.current.find((p) => p.id === draft.thread.projectId);
+    if (!source) return;
+    const repo = await api.git.repoInfo({ threadId }).catch(() => null);
+    setMachineSetup({ threadId, source, target, cloneUrl: repo?.ok ? repo.webUrl : "" });
+  };
 
   const {
     handleImportCliSession,
     handleCreateThreadFromIssue,
     handleCheckoutPr,
   } = useIssueStarters({
-    settings,
+    settings: agentSettings,
     providers,
+    loadAgentCatalog: async (projectId) => {
+      const owner = projects.find(p => p.id === projectId);
+      const hostApi = computerApi(api, owner?.host?.key);
+      const [settings, providers] = await Promise.all([hostApi.settings.get(), hostApi.providers.list()]);
+      return { settings, providers };
+    },
     importCliSession,
     fetchIssue,
     createThread,
@@ -1947,10 +2041,12 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   /** PALETTE_ACTIONS plus "Stop all running threads" while any thread works. */
   const paletteActions = useMemo(
     () =>
-      workingCount > 0
-        ? PALETTE_ACTIONS
-        : PALETTE_ACTIONS.filter((a) => a.id !== "stop-all-threads"),
-    [workingCount],
+      PALETTE_ACTIONS.filter(
+        (a) =>
+          (a.id !== "stop-all-threads" || workingCount > 0) &&
+          (a.id !== "regenerate-title" || selectedThreadId != null),
+      ),
+    [workingCount, selectedThreadId],
   );
 
   const runPaletteAction = useCallback(
@@ -1969,6 +2065,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       else if (id === "add-project") handleAddProject();
       else if (id === "toggle-agents") toggleAgents();
       else if (id === "stop-all-threads") openStopAllConfirm();
+      else if (id === "regenerate-title") handleRegenerateOpenThread();
       else if (id === "reopen-pane") {
         window.dispatchEvent(new Event(REOPEN_PANE_EVENT));
       } else if (id === "fresh-agent-context") {
@@ -1992,6 +2089,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       handleAddProject,
       toggleAgents,
       openStopAllConfirm,
+      handleRegenerateOpenThread,
       restartAgentSession,
     freshAgentContext,
     ],
@@ -2058,6 +2156,10 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     () => api.projects.discoverRecent(),
     [api],
   );
+  const discoverHistoryProjects = useCallback(
+    () => api.projects.discoverHistory(),
+    [api],
+  );
   // One at a time: each add runs git checks, and projects.add is not batched.
   const addProjectPaths = useCallback(
     async (paths: string[]) => {
@@ -2068,6 +2170,30 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       return added;
     },
     [addProject],
+  );
+
+  // Sidebar folder drop: only the Electron preload can turn a dropped File
+  // into an absolute path, so web mode gets no drop target.
+  const droppedPathOf = api.attachments.droppedFilePath;
+  const handleDropProjectFolders = useCallback(
+    (folders: File[], skipped: number) => {
+      if (skipped > 0) {
+        setDropNotice(
+          `Ignored ${skipped === 1 ? "1 file" : `${skipped} files`}: drop folders to add projects`,
+        );
+      }
+      const paths = folders
+        .map((f) => {
+          try {
+            return droppedPathOf?.(f) ?? "";
+          } catch {
+            return "";
+          }
+        })
+        .filter((p) => p.length > 0);
+      if (paths.length > 0) void addProjectPaths(paths);
+    },
+    [droppedPathOf, addProjectPaths],
   );
 
   const pickProjectDirectory = useCallback(
@@ -2082,6 +2208,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
 
   const editProject =
     projects.find((p) => p.id === editProjectId) ?? null;
+  const editProjectComputer = useComputerContext(api, liveComputerHost(editProject?.host, sidebarHosts), settings, localProviders);
 
   // Vite replaces __BUILD_SHA__; node tests leave it undeclared.
   const rendererSha =
@@ -2144,6 +2271,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       !removeFailMessage &&
       !distillError &&
       !chipError &&
+      !dropNotice &&
       !backgroundToast
     ) {
       return null;
@@ -2210,6 +2338,15 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
             onDismiss={dismissChipError}
           />
         )}
+        {dropNotice && (
+          <ArchiveToast
+            docked
+            key={`drop-${dropNotice}`}
+            variant="error"
+            title={dropNotice}
+            onDismiss={dismissDropNotice}
+          />
+        )}
         {backgroundToast && (
           <ArchiveToast
             docked
@@ -2243,6 +2380,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     openBackgroundThread,
     dismissBackgroundToast,
     dismissChipError,
+    dropNotice,
+    dismissDropNotice,
   ]);
   // Only one of these is ever non-null at a time: the toast moves between
   // docks, it never renders twice.
@@ -2259,6 +2398,11 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     <PrHoverFetchContext.Provider value={prDetail}>
     <div className={styles.shell}>
       <ConnectionBanner />
+      <StarPromptToast enabled={!isWebMode() && !loading && !onboardingOpen && threads.length > 0}
+        blocked={settingsOpen || onboardingOpen || Boolean(archiveToastNode || backgroundToast)} claim={api.app.claimStarPrompt} />
+      {computer.key && computer.error && !settingsOpen && <SettingsLoadNotice
+        error={`${computer.label}: ${computer.error}`} loading={computer.loading}
+        onRetry={async () => computer.refresh()} />}
       {settingsError && !settingsOpen && (
         <SettingsLoadNotice error={settingsError} loading={settingsLoading} onRetry={retrySettings} />
       )}
@@ -2400,7 +2544,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onOpenApprovals={openApprovals}
         onCreateThread={handleCreateThread}
         listBaseBranches={listBaseBranches}
-        defaultWorktree={settings?.defaultWorktree ?? false}
+        defaultWorktree={agentSettings?.defaultWorktree ?? false}
         revealThreadId={revealThreadId}
         onRevealHandled={clearReveal}
         scopeRequest={scopeRequest}
@@ -2409,6 +2553,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         listCliSessions={listCliSessions}
         importCliSession={handleImportCliSession}
         onAddProject={handleAddProject}
+        onDropFolders={droppedPathOf ? handleDropProjectFolders : undefined}
         onRemoveProject={handleRemoveProject}
         onEditProject={setEditProjectId}
         projectError={error?.scope === "project" ? error.message : null}
@@ -2505,7 +2650,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
               }
               quotaDemo={quotaDemo}
               providers={providers}
-              modelPrices={settings?.modelPrices}
+              modelPrices={agentSettings?.modelPrices}
               onSelectThread={handleSelectThread}
               existingThreadIds={
                 loading ? undefined : threads.map((t) => t.id)
@@ -2591,6 +2736,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
             <PlanboardView
               projects={projects}
               initialProjectId={planboardProjectId}
+              onProjectScopeChange={setPlanboardProjectId}
+              agentCatalogProjectId={planboardOwner?.id}
               listIssues={listIssues}
               listPrs={listPrs}
               threads={threads}
@@ -2600,11 +2747,11 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
               // Stay on the board after a start (#207): the card moves to In
               // progress here, and the new thread is in the sidebar anyway.
               onStartTask={handleCreateThreadFromIssue}
-              agentProfiles={settings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
+              agentProfiles={planboardComputer.settings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
               defaultOrchestratorProfileId={
-                settings?.defaultOrchestratorProfileId ?? null
+                planboardComputer.settings?.defaultOrchestratorProfileId ?? null
               }
-              providers={providers}
+              providers={planboardComputer.providers}
             />
           ) : view === "kanban" ? (
             <KanbanView
@@ -2636,12 +2783,17 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         detail={visibleDetail}
         detailError={selectedThreadId ? detailError : null}
         onRetryDetail={retryDetail}
+        computer={threadComputer}
+        onReconnectComputer={reconnectThreadComputer}
+        onComputerConnections={() => { setEditRemoteSettings(false); openSettings("connections"); }}
         onLoadOlderMessages={loadOlderMessages}
         onEnsureFullHistory={ensureFullHistory}
         revealMessageId={revealMessageId}
         project={project}
         providers={providers}
-        agentProfiles={settings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
+        agentProfiles={agentSettings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
+        confirmColdResume={settings?.confirmColdClaudeResume !== false}
+        onDontAskColdResume={handleDontAskColdResume}
         workflows={workflows}
         hasProjects={projects.length > 0}
         onAddProject={handleAddProject}
@@ -2657,6 +2809,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onSetPendingWorktree={setPendingWorktree}
         draftMachines={draftMachines}
         onMoveDraftToMachine={moveDraftToMachine}
+        onSetupDraftMachine={setupDraftMachine}
+        onConnectComputer={() => { setEditRemoteSettings(false); openSettings("connections"); }}
         previousWorktree={previousWorktree}
         heroProjects={projects}
         onMoveDraftToProject={handleSetThreadProject}
@@ -2770,7 +2924,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onStopAsk={handleStopAsk}
         onDismissBtw={handleDismissBtw}
         onPromoteBtw={handlePromoteBtw}
-        defaultWorktree={settings?.defaultWorktree ?? false}
+        defaultWorktree={agentSettings?.defaultWorktree ?? false}
         onDeleteThread={handleDeleteThread}
         changesOpen={changesOpen}
         changesNonce={changesNonce}
@@ -2795,7 +2949,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onRevertHunk={revertHunk}
         onSuggestCommitMessage={suggestCommitMessage}
         onListFiles={listFiles}
-        promptSnippets={settings?.promptSnippets}
+        promptSnippets={agentSettings?.promptSnippets}
         mentionThreads={threads.map((t) => ({ id: t.id, title: t.title }))}
         onPickDirectory={pickDirectory}
         onListSnapWindows={listSnapWindows}
@@ -2817,6 +2971,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onListDiscussionsForMention={listDiscussionsForMention}
         onIssueDetailForMention={issueDetailForMention}
         onDiscussionDetailForMention={discussionDetailForMention}
+        onResolveMcpProposal={isWebMode() ? undefined : resolveMcpProposal}
         simulator={simulator}
         simulatorStatus={simulatorStatus}
         devServerStatus={devServerStatus}
@@ -2974,6 +3129,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
           )}
         </div>
         <WorkflowsModal
+          key={computer.key || "local"}
           open={workflowsOpen}
           onClose={closeWorkflows}
           workflows={workflows}
@@ -3011,26 +3167,39 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         <Suspense fallback={null}>
         {settingsLoaded && (
         <SettingsModal
+          key={editRemoteSettings ? settingsComputer.key : "local"}
           open={settingsOpen}
           onClose={closeSettings}
+          computer={settingsComputer.key ? {
+            label: settingsComputer.label, remote: editRemoteSettings,
+            onChange: setEditRemoteSettings,
+          } : undefined}
+          providerApi={editRemoteSettings && settingsComputer.key ? settingsComputer.api : api}
           initialPane={settingsPane}
-          settings={settings}
-          settingsError={settingsError}
-          settingsLoading={settingsLoading}
-          onRetrySettings={retrySettings}
-          providers={providers}
-          onRefreshProviders={handleModelPickerOpen}
-          onProviderSignIn={handleProviderSignIn}
+          settings={editRemoteSettings && settingsComputer.key ? settingsComputer.settings : settings}
+          settingsError={editRemoteSettings && settingsComputer.key ? settingsComputer.error : settingsError}
+          settingsLoading={editRemoteSettings && settingsComputer.key ? settingsComputer.loading : settingsLoading}
+          onRetrySettings={editRemoteSettings && settingsComputer.key ? async () => settingsComputer.refresh() : retrySettings}
+          providers={editRemoteSettings && settingsComputer.key ? settingsComputer.providers : localProviders}
+          onRefreshProviders={editRemoteSettings && settingsComputer.key ? settingsComputer.refresh : () => void refreshLocalProviders()}
+          onProviderSignIn={editRemoteSettings && settingsComputer.key
+            ? async (providerId, opts) => {
+                if (!signInThreadId || computer.key !== settingsComputer.key) throw new Error(`Open a thread on ${settingsComputer.label}, or use its own window, to install or sign in there.`);
+                await handleProviderSignIn(providerId, opts);
+              }
+            : (providerId, opts) => handleProviderSignIn(providerId, { ...opts, shell: true })}
           status={appStatus}
           update={updateStatus}
           onCheckUpdate={checkUpdate}
           onDownloadUpdate={downloadUpdate}
           onApplyUpdate={applyUpdate}
-          onSaveSettings={(patch) => saveSettings(patch)}
+          onSaveSettings={editRemoteSettings && settingsComputer.key ? settingsComputer.save : saveSettings}
           onTestWebhook={testWebhook}
           onShowOnboarding={showOnboarding}
           onOpenConnection={(input) => api.app.openRemoteConnection(input)}
+          cloudApi={api.app}
           onForgetConnection={(input) => api.app.forgetRemoteConnection(input)}
+          onManageRemoteServer={(input) => api.app.manageRemoteServer(input)}
           onInstallSolenta={(input) => api.app.installRemoteSolenta(input)}
           onSidebarHosts={(hosts) => api.app.setSidebarHosts(hosts)}
           sidebarHosts={sidebarHosts}
@@ -3120,6 +3289,23 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
           onCancel={() => setStopAllConfirmOpen(false)}
         />
         <Suspense fallback={null}>
+        {machineSetup && (
+          <RunOnMachineSetup
+            key={`${machineSetup.threadId}:${machineSetup.target.hostKey ?? ""}`}
+            {...machineSetup}
+            api={api}
+            addProject={addProject}
+            cloneProject={cloneProject}
+            onClose={() => setMachineSetup(null)}
+            assertOnline={() => {
+              const key = machineSetup.target.hostKey;
+              if (key && sidebarHostsRef.current.find((h) => h.key === key)?.status !== "online") {
+                throw new Error("This computer is offline. Reconnect it in Settings → Connections, then retry.");
+              }
+            }}
+            onMove={(project) => moveDraftToMachineRef.current(machineSetup.threadId, project.id, project)}
+          />
+        )}
         {addPathOpen && (
           <AddProjectPathModal
             onClose={() => setAddPathOpen(false)}
@@ -3138,6 +3324,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
             onPickDirectory={
               isWebMode() ? undefined : pickProjectDirectory
             }
+            onDiscoverHistory={discoverHistoryProjects}
+            onImportCliSession={handleImportCliSession}
           />
         )}
         {editProject && (
@@ -3145,11 +3333,11 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
             project={editProject}
             onClose={() => setEditProjectId(null)}
             onSubmit={submitEditProject}
-            providers={providers}
-            globalProvider={settings?.defaultProvider ?? null}
-            globalDefaultWorktree={settings?.defaultWorktree ?? false}
-            globalDefaultMergeMethod={settings?.defaultMergeMethod ?? null}
-            agentProfiles={settings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
+            providers={editProjectComputer.providers}
+            globalProvider={editProjectComputer.settings?.defaultProvider ?? null}
+            globalDefaultWorktree={editProjectComputer.settings?.defaultWorktree ?? false}
+            globalDefaultMergeMethod={editProjectComputer.settings?.defaultMergeMethod ?? null}
+            agentProfiles={editProjectComputer.settings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
             onMoveConfigToRepo={() =>
               api.projects.moveConfigToRepo({ projectId: editProject.id })
             }

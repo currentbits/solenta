@@ -10,16 +10,13 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { execFileSync } = require("node:child_process");
 const { Store } = require("../store.js");
 const services = require("../services.js");
 const { createRunner } = require("../runner.js");
 const { writeFakeBin } = require("./support/fakeBin.js");
 const { rmTree } = require("./support/rmTree.js");
 
-function git(cwd, args) {
-  execFileSync("git", args, { cwd, stdio: "ignore" });
-}
+const { git } = require("./support/git.js");
 
 async function loadCore() {
   const corePath = path.join(__dirname, "../../core/dist/index.js");
@@ -153,5 +150,19 @@ process.exit(0);
       !sent.trimStart().startsWith("/commit"),
       "CLI prompt must be the expanded skill, not the slash token",
     );
+  });
+
+  it("expands a mid-sentence user skill but leaves agent notices unexpanded", async () => {
+    const thread = store.getThreads()[0];
+    const prompt = "Please use /commit, then explain.";
+    await runner.startRun({ threadId: thread.id, prompt });
+    await waitFor(() => store.getThread(thread.id).status === "done");
+    let argv = JSON.parse(fs.readFileSync(argvFile, "utf8"));
+    assert.match(argv[argv.indexOf("-p") + 1], /Look at git diff --staged/);
+    assert.ok(store.getMessages(thread.id).some((m) => m.role === "user" && m.text === prompt));
+    await runner.startRun({ threadId: thread.id, prompt, fromNotice: true });
+    await waitFor(() => store.getThread(thread.id).status === "done");
+    argv = JSON.parse(fs.readFileSync(argvFile, "utf8"));
+    assert.doesNotMatch(argv[argv.indexOf("-p") + 1], /Look at git diff --staged/);
   });
 });

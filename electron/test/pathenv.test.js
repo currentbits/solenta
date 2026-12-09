@@ -13,6 +13,16 @@ const {
 } = require("../pathEnv.js");
 
 describe("parseLoginPath", () => {
+  it("wraps the probe in a subshell for POSIX shells but not for fish", () => {
+    const calls = [];
+    const fake = (file, args) => { calls.push({ file, cmd: args[1] }); return ""; };
+    captureLoginPath({ SHELL: "/bin/bash" }, fake, "darwin");
+    captureLoginPath({ SHELL: "/opt/homebrew/bin/fish" }, fake, "darwin");
+    assert.match(calls[0].cmd, /^\(printf .*\)$/);
+    assert.match(calls[1].cmd, /^printf /);
+    assert.doesNotMatch(calls[1].cmd, /^\(/);
+  });
+
   it("extracts entries between the markers", () => {
     const out = "__CODER_PATH_BEGIN__/a:/b:/c__CODER_PATH_END__";
     assert.deepEqual(parseLoginPath(out), ["/a", "/b", "/c"]);
@@ -250,6 +260,49 @@ describe("primeProcessPath / refreshLoginPath (#1475)", () => {
     assert.equal(env.PATH, "C:\\a;C:\\b");
     assert.equal(whenPathReady(), null);
   });
+
+  it("retries failed discovery without blocking spawns and stops after success", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { stopLoginPathRefresh } = require("../pathEnv.js");
+    t.after(stopLoginPathRefresh);
+    let calls = 0;
+    const env = { PATH: "/usr/bin", SHELL: "/bin/zsh" };
+    primeProcessPath({ cacheFile: path.join(tmp(), "cache"), env, platform: "darwin", home: "/h", existsFn: () => false,
+      execFn: (file, args, opts, cb) => {
+        calls++;
+        cb(null, calls === 1 ? "" : "__CODER_PATH_BEGIN__/recovered/bin__CODER_PATH_END__");
+      },
+    });
+    assert.equal(await refreshLoginPath(), null);
+    assert.equal(whenPathReady(), null);
+    assert.equal(env.PATH, "/usr/bin");
+    t.mock.timers.tick(30_000);
+    await refreshLoginPath();
+    assert.equal(env.PATH, "/recovered/bin:/usr/bin");
+    t.mock.timers.tick(300_000);
+    assert.equal(calls, 2);
+  });
+
+  it("bounds retries and ignores a capture after shutdown or re-prime", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { stopLoginPathRefresh } = require("../pathEnv.js");
+    t.after(stopLoginPathRefresh);
+    let calls = 0;
+    primeProcessPath({ cacheFile: path.join(tmp(), "cache"), env: { PATH: "/usr/bin" }, platform: "darwin", home: "/h", existsFn: () => false,
+      execFn: (file, args, opts, cb) => { calls++; cb(null, ""); },
+    });
+    await refreshLoginPath();
+    for (let i = 0; i < 15; i++) { t.mock.timers.tick(30_000); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
+    assert.equal(calls, 11);
+    const shell = deferredShell("__CODER_PATH_BEGIN__/stale/bin__CODER_PATH_END__");
+    const env = { PATH: "/usr/bin" };
+    primeProcessPath({ cacheFile: path.join(tmp(), "cache"), env, platform: "darwin", home: "/h", existsFn: () => false, execFn: shell.execFn });
+    const pending = refreshLoginPath();
+    stopLoginPathRefresh();
+    shell.release();
+    await pending;
+    assert.equal(env.PATH, "/usr/bin");
+  });
 });
 
 describe("login env (#320)", () => {
@@ -291,5 +344,28 @@ describe("login env (#320)", () => {
     assert.equal(env.PATH, "/login/bin:/usr/bin");
     assert.equal(env.TOKEN, "s3cret");
     assert.ok(!fs.readFileSync(cacheFile, "utf8").includes("s3cret"));
+  });
+});
+
+describe("login shell with a DEBUG trap that echoes each command", () => {
+  it("captures the real PATH and env, not the echoed command text", { skip: process.platform === "win32" || !fs.existsSync("/bin/bash") }, async () => {
+    const { captureLoginPathAsync, primeProcessPath, refreshLoginPath } = require("../pathEnv.js");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pathenv-trap-"));
+    fs.writeFileSync(
+      path.join(home, ".bash_profile"),
+      "export PATH=/trap/bin:$PATH\nexport CODER_TRAP_LAST=tail\ntrap 'echo \"$BASH_COMMAND\"' DEBUG\n",
+    );
+    const env = { HOME: home, SHELL: "/bin/bash", PATH: "/usr/bin:/bin" };
+    // /etc/profile may add system dirs (macOS path_helper); the rc's entry
+    // must lead and no echoed command text may leak in.
+    for (const login of [await captureLoginPathAsync(env), captureLoginPath(env)]) {
+      assert.equal(login?.[0], "/trap/bin", JSON.stringify(login));
+      assert.ok(login.includes("/usr/bin") && login.every((e) => e.startsWith("/")), JSON.stringify(login));
+    }
+
+    primeProcessPath({ cacheFile: path.join(home, "cache.json"), env, existsFn: () => false, home, platform: process.platform });
+    await refreshLoginPath();
+    assert.equal(env.CODER_TRAP_LAST, "tail");
+    assert.ok(Object.keys(env).every((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)), Object.keys(env).join(","));
   });
 });

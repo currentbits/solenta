@@ -140,7 +140,7 @@ export const KEYBINDINGS: readonly KeybindingDef[] = [
   },
   {
     id: "composer.steer",
-    label: "Steer the live turn",
+    label: "Use the opposite follow-up action once (queue / steer)",
     scope: "composer",
     chord: "mod+shift+enter",
   },
@@ -268,6 +268,13 @@ export const KEYBINDINGS: readonly KeybindingDef[] = [
     scope: "window",
     // mod+shift+s is composer.unstash; this is the next free slot.
     chord: "mod+shift+a",
+  },
+  {
+    id: "thread.regenerateTitle",
+    label: "Regenerate the open thread's title",
+    scope: "window",
+    // mod+r and mod+shift+r are the View menu's reload/force reload.
+    chord: "mod+alt+r",
   },
   {
     id: "turn.prev",

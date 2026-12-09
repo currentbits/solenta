@@ -234,7 +234,7 @@ describe("preview MCP tool (issue #155)", () => {
     const calls = [];
     const deps = makeDeps();
     deps.preview = Object.fromEntries(
-      ["snapshot", "diagnostics", "viewport", "click", "type"].map((name) => [
+      ["snapshot", "diagnostics", "viewport", "click", "type", "webmcpTools", "webmcpInvoke", "webmcpCancel"].map((name) => [
         name,
         async (input) => {
           calls.push([name, input]);
@@ -249,12 +249,18 @@ describe("preview MCP tool (issue #155)", () => {
     await h.preview({ ...base, action: "viewport", preset: "mobile" });
     await h.preview({ ...base, action: "click", ref: "s1e2" });
     await h.preview({ ...base, action: "type", ref: "s1e3", text: "a@b.co" });
+    await h.preview({ ...base, action: "webmcp_tools" });
+    await h.preview({ ...base, action: "webmcp_invoke", ref: "w123", arguments: { text: "test" }, invocationId: "call1" });
+    await h.preview({ ...base, action: "webmcp_cancel", invocationId: "call1" });
     assert.deepEqual(calls, [
       ["snapshot", { threadId: "t1" }],
       ["diagnostics", { threadId: "t1" }],
       ["viewport", { threadId: "t1", preset: "mobile" }],
       ["click", { threadId: "t1", selector: undefined, ref: "s1e2" }],
       ["type", { threadId: "t1", selector: undefined, ref: "s1e3", text: "a@b.co" }],
+      ["webmcpTools", { threadId: "t1" }],
+      ["webmcpInvoke", { threadId: "t1", ref: "w123", arguments: { text: "test" }, invocationId: "call1" }],
+      ["webmcpCancel", { threadId: "t1", invocationId: "call1" }],
     ]);
   });
 
@@ -310,6 +316,23 @@ describe("preview MCP tool: per-thread browser access (#1797)", () => {
     deps.store.updateThread("t1", { browserAccess: true });
     const out = await h.preview({ threadId: "t1", projectId: "p1", action: "info" });
     assert.deepEqual(out, { ok: true });
+  });
+});
+
+describe("MCP connector proposals", () => {
+  it("only records a proposal for the bound own thread and cannot approve it", async () => {
+    const deps = makeDeps();
+    const handlers = createToolHandlers({ ...deps, boundThreadId: "t1", boundProjectId: "p1" });
+    const input = { threadId: "t1", projectId: "p1", action: "add", config: {
+      name: "test-tools", transport: "http", url: "https://tools.example/mcp",
+    } };
+    const response = await handlers.mcp_propose(input);
+    assert.equal(response.status, "pending");
+    assert.equal(deps.store.getThread("t1").mcpProposals[0].status, "pending");
+    assert.equal(deps.store.getSettings().mcpServers, undefined);
+    assert.equal(handlers.mcp_approve, undefined);
+    await assert.rejects(handlers.mcp_propose({ ...input, threadId: "t2" }), /own|bound|not/);
+    await assert.rejects(handlers.mcp_propose({ ...input, threadId: "t3", projectId: "p2" }), /own|bound|not/);
   });
 });
 
@@ -1575,6 +1598,16 @@ describe("orch-server HTTP", () => {
       fs.readFileSync(path.join(tmpDir, "orch-server.json"), "utf8"),
     );
 
+    for (const [query, visible] of [["", false], ["projectId=p1&threadId=t1", true], ["projectId=p1&threadId=t2", false], ["projectId=p2&threadId=t1", false]]) {
+      const listed = await mcpPost(st.port, cfg.token, { jsonrpc: "2.0", id: 101, method: "tools/list", params: {} }, { query });
+      const plan = listed.body.result.tools.find((t) => t.name === "update_plan");
+      assert.equal(Boolean(plan), visible);
+      if (plan) {
+        assert.equal(plan._meta["anthropic/alwaysLoad"], true);
+        assert.equal(plan.inputSchema.properties.items.maxItems, 12);
+      }
+    }
+
     const init = {
       jsonrpc: "2.0",
       id: 1,
@@ -1614,12 +1647,23 @@ describe("orch-server HTTP", () => {
     assert.ok(autoSchema.properties.preset.enum.includes("cron"));
     const linkSchema = list.body.result.tools.find((t) => t.name === "link_pull_request").inputSchema;
     assert.equal(linkSchema.properties.primary.type, "boolean");
+    const previewSchema = list.body.result.tools.find((t) => t.name === "preview").inputSchema;
+    for (const action of ["webmcp_tools", "webmcp_invoke", "webmcp_cancel"]) {
+      assert.ok(previewSchema.properties.action.enum.includes(action));
+    }
+    assert.equal(previewSchema.properties.arguments.type, "object");
+    assert.equal(previewSchema.properties.invocationId.maxLength, 128);
+    const proposalSchema = list.body.result.tools.find((t) => t.name === "mcp_propose").inputSchema;
+    assert.deepEqual(proposalSchema.properties.action.enum, ["add", "remove"]);
+    assert.equal(proposalSchema.properties.config.additionalProperties, false);
+    assert.ok(!proposalSchema.properties.config.properties.token);
     const names = list.body.result.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
       "ask_user",
       "automation_create",
       "hypothesis_record",
       "link_pull_request",
+      "mcp_propose",
       "peer_send",
       "preview",
       "refresh_worker_snapshot",
@@ -1643,6 +1687,8 @@ describe("orch-server HTTP", () => {
       "thread_status",
       "thread_stop",
       "threads_list",
+      "work_dismiss",
+      "work_list",
       "work_suggest",
     ]);
   });
@@ -1665,6 +1711,35 @@ describe("orch-server HTTP", () => {
     assert.equal(payload[0].id, "t1");
     assert.equal(payload[0].archived, false);
     assert.ok(!payload.some((t) => t.id === "t3"));
+  });
+
+  it("lists and dismisses suggested work over a bound MCP session", async () => {
+    const { orch, deps } = await startOrch();
+    const { recordSuggestion } = require("../services.js");
+    const chip = recordSuggestion(deps.store, {
+      threadId: "t1", title: "Already fixed", prompt: "Old work",
+    });
+    const refreshed = [];
+    deps.runner.refreshDetail = (id) => refreshed.push(id);
+    const st = orch.getStatus();
+    const cfg = JSON.parse(fs.readFileSync(path.join(tmpDir, "orch-server.json"), "utf8"));
+    const call = async (name, args) => {
+      const response = await mcpPost(st.port, cfg.token, {
+        jsonrpc: "2.0", id: 5, method: "tools/call",
+        params: { name, arguments: { threadId: "t1", projectId: "p1", ...args } },
+      }, { query: "projectId=p1&threadId=t1" });
+      assert.equal(response.status, 200);
+      return response.body.result;
+    };
+    const listed = await call("work_list");
+    assert.deepEqual(JSON.parse(listed.content[0].text), { suggestions: [chip] });
+    const refused = await call("work_dismiss", { threadId: "t2", suggestionId: chip.id });
+    assert.equal(refused.isError, true);
+    assert.equal(deps.store.getThread("t1").suggestions[0].status, "open");
+    const dismissed = await call("work_dismiss", { suggestionId: chip.id });
+    assert.deepEqual(JSON.parse(dismissed.content[0].text), { dismissed: true, status: "dismissed" });
+    assert.deepEqual(refreshed, ["t1"]);
+    assert.deepEqual(JSON.parse((await call("work_list")).content[0].text), { suggestions: [] });
   });
 
   it("lists the PR + CI tools only for a GitHub-origin session (#1749)", async () => {
