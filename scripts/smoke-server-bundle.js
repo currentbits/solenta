@@ -14,6 +14,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const assert = require("node:assert/strict");
 const { spawn, execFileSync } = require("node:child_process");
 const { invokeRemote } = require("../electron/remoteConnections.js");
 
@@ -35,6 +36,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   execFileSync("tar", ["-xzf", archive, "-C", tmp]);
   const bin = path.join(tmp, "solenta-server", "bin");
   step(`bundled node ${execFileSync(path.join(bin, "node"), ["--version"], { encoding: "utf8" }).trim()} (${process.platform}-${process.arch})`);
+  const app = path.join(tmp, "solenta-server", "app");
+  const proofCheck = `const p = require(${JSON.stringify(path.join(app, "electron/cloud/protocol.js"))}); (async () => { const key = await p.createKeyPair(); const proof = await p.signProof(key.privateJwk, { nonce: "package-check" }, "package-check", "package-check"); const claims = await p.verifyProof(proof, key.publicJwk, { purpose: "package-check", audience: "package-check" }); if (claims.nonce !== "package-check") process.exit(1); })().catch(() => process.exit(1));`;
+  execFileSync(path.join(bin, "node"), ["-e", proofCheck], { cwd: home, stdio: "pipe" });
+  assert.match(execFileSync(path.join(bin, "solenta-connect"), ["--help"], { cwd: home, encoding: "utf8" }), /login.*link.*status/s);
+  step("bundled cloud proof dependency and connect CLI resolve outside the checkout");
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
   execFileSync("git", ["-c", "user.email=s@s", "-c", "user.name=s", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: repo });
 
@@ -58,6 +64,28 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const token = fs.readFileSync(path.join(tmp, "data", "web-token"), "utf8").trim();
     const tokens = { get: () => token, set() { return true; }, delete() {} };
     const call = (ch, args) => invokeRemote({ url: `http://127.0.0.1:${port}` }, ch, args, { tokens });
+
+    const descriptor = await fetch(`http://127.0.0.1:${port}/.well-known/solenta`, { redirect: "error" }).then(r => r.json());
+    const packaged = JSON.parse(fs.readFileSync(path.join(tmp, "solenta-server", "app", "package.json"), "utf8"));
+    assert.equal(packaged.connectOrigin, require("../package.json").connectOrigin, "server archive must preserve its optional self-hosted broker configuration");
+    assert.equal(descriptor.runtimeKind, "server");
+    assert.equal(descriptor.computerId, fs.readFileSync(path.join(tmp, "data", "computer-id"), "utf8").trim());
+    assert.equal(descriptor.buildSha, packaged.buildSha);
+    if (packaged.releaseTag) assert.equal(descriptor.releaseTag, packaged.releaseTag);
+    const status = await call("app:status", []);
+    assert.equal(status.computer.computerId, descriptor.computerId);
+    assert.equal(status.build.runtimeKind, "server");
+    assert.equal(status.build.buildSha, packaged.buildSha);
+    step("public and authenticated computer/build identity agree");
+    // isBuildMismatch compares app:status build.sha with the renderer's baked
+    // __BUILD_SHA__ exactly; a short/full mismatch boots every browser into
+    // "Reload required".
+    const assets = path.join(tmp, "solenta-server", "app", "dist", "assets");
+    assert.ok(
+      fs.readdirSync(assets).some((f) => f.endsWith(".js") && fs.readFileSync(path.join(assets, f), "utf8").includes(JSON.stringify(status.build.sha))),
+      `renderer bundle is stamped with server build ${status.build.sha}`,
+    );
+    step("renderer build stamp matches the server");
 
     const project = await call("projects:add", [repo]);
     const thread = await call("threads:create", [{ projectId: project.id, title: "smoke", worktree: true }]);

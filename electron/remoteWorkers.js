@@ -32,6 +32,7 @@ function lastReplyLine(detail) {
  * }} deps
  */
 function createRemoteWorkers({ store, hub, deliver, runner }) {
+  const sameHost = (left, right) => left === right || hub.sameComputer?.(left, right) === true;
   /** Leads with a remote worker still out. Built from the store on first use. */
   let leads = null;
   function pendingLeads() {
@@ -46,9 +47,8 @@ function createRemoteWorkers({ store, hub, deliver, runner }) {
   }
 
   function findHost(name) {
-    const want = String(name).trim().toLowerCase();
     const hosts = hub.list({ peers: true });
-    const host = hosts.find((h) => h.key.toLowerCase() === want || h.label.toLowerCase() === want);
+    const host = hub.findHost(name);
     if (!host) {
       const names = hosts.map((h) => `"${h.label}"`).join(", ");
       throw new Error(
@@ -71,7 +71,9 @@ function createRemoteWorkers({ store, hub, deliver, runner }) {
     const project = store.getProject(lead.projectId);
     const slug = String((project && project.slug) || "").toLowerCase();
     // Same repo = same slug (owner/name from origin, or the folder name).
-    const there = hub.projectsOf(host.key).find(
+    const projects = await hub.invoke(host.key, "projects:list", []);
+    if (!Array.isArray(projects)) throw new Error(`${host.label} returned an invalid project list.`);
+    const there = projects.find(
       (p) => p && !p.scratch && String(p.slug || "").toLowerCase() === slug,
     );
     if (!there) {
@@ -264,7 +266,7 @@ function createRemoteWorkers({ store, hub, deliver, runner }) {
     for (const leadId of [...set]) {
       const lead = store.getThread(leadId);
       const all = lead && Array.isArray(lead.remoteWorkers) ? lead.remoteWorkers : [];
-      const done = all.filter((w) => w.out && w.hostKey === key && finished(w, byId.get(w.threadId)));
+      const done = all.filter((w) => w.out && sameHost(w.hostKey, key) && finished(w, byId.get(w.threadId)));
       if (done.length) {
         store.updateThread(leadId, {
           remoteWorkers: all.map((w) => (done.includes(w) ? { ...w, out: false, first: false, sawWorking: false } : w)),
@@ -284,7 +286,7 @@ function createRemoteWorkers({ store, hub, deliver, runner }) {
   function onCrewCall(hostKey, payload) {
     const { RELAYED_TOOLS } = require("./crewRelay.js");
     const hit = payload && find(String(payload.workerId || ""));
-    if (!hit || hit.w.hostKey !== hostKey) return null;
+    if (!hit || !sameHost(hit.w.hostKey, hostKey)) return null;
     const lead = store.getThread(hit.leadId);
     if (!lead) return Promise.reject(new Error("Your lead thread no longer exists."));
     if (!RELAYED_TOOLS.has(payload.tool)) return Promise.reject(new Error(`${payload.tool} does not run on the lead's computer.`));

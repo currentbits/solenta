@@ -267,7 +267,7 @@ function parsePromptSnippets(raw, strict) {
  * AUTO_SETTLE_AFTER_DAYS — old stores without the key heal here so null
  * remains "user disabled" and is never confused with "never configured".
  */
-const DEFAULT_AUTO_SETTLE_AFTER_DAYS = 3;
+const DEFAULT_AUTO_SETTLE_AFTER_DAYS = 7;
 
 /**
  * Default PR size cap in changed lines (additions + deletions vs the base
@@ -405,10 +405,10 @@ function validateQuotaFailover(raw) {
  * Normalize settings from disk.
  *
  * autoSettleAfterDays tri-state at the store boundary:
- *   - key ABSENT on old stores → DEFAULT (3)  (contract: missing = constant)
+ *   - key ABSENT on old stores → DEFAULT (7)  (contract: missing = constant)
  *   - null                      → null         (user disabled inactivity path)
  *   - positive integer          → kept
- *   - junk on disk              → DEFAULT (3)  (heal; setSettings rejects junk)
+ *   - junk on disk              → DEFAULT (7)  (heal; setSettings rejects junk)
  *
  * dailyBudgetUsd and orchestrationBudgetUsd still collapse absent/junk →
  * null (no-cap).
@@ -564,6 +564,7 @@ function normalizeSettings(raw) {
     stayAwake: "agent",
     quotaWaitAutoResume: true,
     confirmQuitWithActiveWork: true,
+    confirmColdClaudeResume: true,
     pinchZoomWindow: true,
     closeToTray: false,
     menuBarUsage: false,
@@ -756,6 +757,10 @@ function normalizeSettings(raw) {
   settings.confirmQuitWithActiveWork =
     /** @type {{ confirmQuitWithActiveWork?: unknown }} */ (obj)
       .confirmQuitWithActiveWork !== false;
+  // Cold Claude resume confirm: only an explicit false opts out.
+  settings.confirmColdClaudeResume =
+    /** @type {{ confirmColdClaudeResume?: unknown }} */ (obj)
+      .confirmColdClaudeResume !== false;
   // pinchZoomWindow (#1807): default on; only an explicit false pins the
   // visual zoom limit at 1 (no trackpad pinch magnification).
   settings.pinchZoomWindow =

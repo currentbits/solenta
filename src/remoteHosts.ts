@@ -3,10 +3,14 @@
  * Also the Teleport targets in the thread menu (#1702).
  */
 
-import type { CoderApi, SidebarHostStatus } from "./shared/ipc";
+import type { CoderApi, SidebarHostStatus, RemoteComputerDescriptor, CloudRouteRef } from "./shared/ipc";
 
 export type SavedHost = {
   id: string;
+  computerId?: string;
+  cloud?: CloudRouteRef;
+  descriptor?: RemoteComputerDescriptor;
+  legacy?: true;
   label: string;
   host: string;
   remotePort: number;
@@ -31,7 +35,13 @@ export function loadHosts(): SavedHost[] {
       typeof item.label === "string" && typeof item.host === "string" &&
       Number.isInteger(item.remotePort) && item.remotePort > 0 &&
       item.remotePort <= 65535 &&
-      (item.url === undefined || typeof item.url === "string"),
+      (item.url === undefined || typeof item.url === "string") &&
+      (item.computerId === undefined || typeof item.computerId === "string") &&
+      (item.cloud === undefined || (item.cloud && typeof item.cloud.accountId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(item.cloud.accountId) &&
+        typeof item.cloud.computerId === "string" && item.cloud.computerId === item.computerId &&
+        /^[a-zA-Z0-9][a-zA-Z0-9._:-]{7,127}$/.test(item.cloud.computerId) &&
+        (item.cloud.scopes === undefined || (Array.isArray(item.cloud.scopes) && item.cloud.scopes.length > 0 &&
+          item.cloud.scopes.every((scope: unknown) => typeof scope === "string" && ["full", "read", "steer", "files", "git", "terminal:observe", "terminal:type", "preview", "settings"].includes(scope)))))),
     ).slice(0, 30);
   } catch {
     return [];
@@ -42,8 +52,8 @@ export function loadHosts(): SavedHost[] {
  * The hub's key for a saved host, also what its row shows: the address of
  * a direct route, else host:port.
  */
-export function hostKeyOf(h: Pick<SavedHost, "host" | "remotePort" | "url">): string {
-  return h.url || `${h.host}:${h.remotePort}`;
+export function hostKeyOf(h: Pick<SavedHost, "host" | "remotePort" | "url" | "cloud">): string {
+  return h.cloud ? `cloud:${h.cloud.accountId}:${h.cloud.computerId}` : h.url || `${h.host}:${h.remotePort}`;
 }
 
 /**
@@ -53,10 +63,26 @@ export function hostKeyOf(h: Pick<SavedHost, "host" | "remotePort" | "url">): st
 export function pushSidebarHosts(
   setSidebarHosts: CoderApi["app"]["setSidebarHosts"] | undefined,
   hosts: SavedHost[] = loadHosts(),
+  options?: { throwOnError?: boolean },
 ): Promise<SidebarHostStatus[]> {
   if (typeof setSidebarHosts !== "function") return Promise.resolve([]);
   const shown = hosts
     .filter((h) => h.inSidebar)
-    .map(({ host, remotePort, url, label }) => ({ host, remotePort, label, ...(url ? { url } : {}) }));
-  return setSidebarHosts(shown).catch(() => []);
+    .map(({ host, remotePort, url, label, computerId, legacy, cloud }) => ({ host, remotePort, label, ...(cloud ? { cloud } : {}), ...(url ? { url } : {}), ...(computerId ? { computerId } : {}), ...(legacy ? { allowLegacy: true } : {}) }));
+  const result = setSidebarHosts(shown);
+  return options?.throwOnError ? result : result.catch(() => []);
+}
+
+/** Routes stay separate for credential storage; only verified identities group. */
+export type SavedComputer = { key: string; computerId?: string; label: string; routes: SavedHost[] };
+export function groupSavedComputers(hosts: SavedHost[]): SavedComputer[] {
+  const computers = new Map<string, SavedComputer>();
+  for (const route of hosts) {
+    const key = route.computerId ? `computer:${route.computerId}` : `route:${hostKeyOf(route)}`;
+    const held = computers.get(key);
+    if (held) {
+      if (!held.routes.some((r) => hostKeyOf(r) === hostKeyOf(route))) held.routes.push(route);
+    } else computers.set(key, { key, computerId: route.computerId, label: route.label, routes: [route] });
+  }
+  return [...computers.values()];
 }

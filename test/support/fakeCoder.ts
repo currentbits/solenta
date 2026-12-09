@@ -349,6 +349,7 @@ export interface FakeOptions {
   insights?: FailureMode[];
   /** Override usage.byDay (default: empty ledger). */
   usage?: UsageReport;
+  cliUsage?: UsageReport;
   /** Solenta Web (#1512 I2). Default: off, no devices, no Tailscale. */
   webAccess?: WebAccessStatus;
 }
@@ -440,6 +441,7 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
     stayAwake: "agent",
     quotaWaitAutoResume: true,
     confirmQuitWithActiveWork: true,
+    confirmColdClaudeResume: true,
     resumeInterruptedRuns: true,
     combineQueuedFollowUps: true,
     agentBugReports: true,
@@ -788,6 +790,7 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
 
   const api = {
     app: {
+      claimStarPrompt: async () => false,
       status: () =>
         rec(
           "app.status",
@@ -870,6 +873,13 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
           restartNeeded: false,
         }),
       answerSshPrompt: (input: unknown) => rec("app.answerSshPrompt", [input], undefined),
+      cloudStatus: () => rec("app.cloudStatus", [], { account: { configured: false, signedIn: false }, host: null }),
+      cloudLogin: () => rec("app.cloudLogin", [], { configured: false, signedIn: false }),
+      cloudLogout: () => rec("app.cloudLogout", [], { revocationPending: false }),
+      cloudComputers: () => rec("app.cloudComputers", [], []),
+      cloudLink: () => rec("app.cloudLink", [], { configured: false, supported: false, enabled: false, computerId: "local-computer", state: "unlinked" as const, revocationPending: false }),
+      cloudUnlink: (input: unknown) => rec("app.cloudUnlink", [input], { revocationPending: false }),
+      cloudConnect: (input: unknown) => rec("app.cloudConnect", [input], { host: "cloud.example.com", remotePort: 443, tokenSaved: false }),
     },
     memory: {
       search: (input: unknown) => rec("memory.search", [input], [] as MemoryEntryInfo[]),
@@ -1068,6 +1078,16 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
           }
           next.confirmQuitWithActiveWork = v;
         }
+        if (Object.prototype.hasOwnProperty.call(p, "confirmColdClaudeResume")) {
+          const v = p.confirmColdClaudeResume;
+          if (typeof v !== "boolean") {
+            calls.push({ channel: "settings.set", args: [patch] });
+            return Promise.reject(
+              new Error("confirmColdClaudeResume must be a boolean"),
+            );
+          }
+          next.confirmColdClaudeResume = v;
+        }
         if (Object.prototype.hasOwnProperty.call(p, "worktreeRoot")) {
           const v = typeof p.worktreeRoot === "string" ? p.worktreeRoot.trim() : "";
           if (v && !v.startsWith("/")) {
@@ -1228,6 +1248,7 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
         }),
     },
     mcp: {
+      resolveProposal: async () => { throw new Error("MCP proposal fixture unavailable"); },
       list: () =>
         rec(
           "mcp.list",
@@ -3011,6 +3032,14 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
         threads = threads.map((t) => (t.id === i.threadId ? next : t));
         return Promise.resolve(next);
       },
+      regenerateTitle: (input: unknown) => {
+        const i = input as { threadIds: string[] };
+        return rec(
+          "threads.regenerateTitle",
+          [input],
+          i.threadIds.map((threadId) => ({ threadId, title: null })),
+        );
+      },
       setProvider: (input: unknown) => rec("threads.setProvider", [input], thread()),
       setReasoningEffort: (input: unknown) =>
         rec("threads.setReasoningEffort", [input], thread()),
@@ -3373,11 +3402,11 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
       },
     },
     usage: {
-      byDay: () =>
+      byDay: (input) =>
         rec(
           "usage.byDay",
-          [],
-          opts.usage ?? ({ byDay: {}, threadsByDay: {} } as UsageReport),
+          input ? [input] : [],
+          (input?.scope === "cli" ? opts.cliUsage : opts.usage) ?? ({ byDay: {}, threadsByDay: {} } as UsageReport),
         ),
       providerLimits: () => rec("usage.providerLimits", [], [] as ProviderUsage[]),
     },
@@ -3794,6 +3823,7 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
           owner: "owner",
           repo: "repo",
           webUrl: "https://github.com/owner/repo",
+          originIdentity: "github.com/owner/repo",
         } as GitRepoInfo),
       publish: (input: unknown) =>
         rec("git.publish", [input], {
@@ -4038,6 +4068,8 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
         }),
     },
     web: {
+      enrollmentStatus: () => rec("web.enrollmentStatus", [], { computerId: "test-computer", devices: web.devices }),
+      createEnrollment: (input: { name: string; scopes?: WebDeviceInfo["scopes"] }) => rec("web.createEnrollment", [input], { grant: "g".repeat(43), name: input.name, scopes: input.scopes ?? ["read"], expiresAt: Date.now() + 300000, sessionTtlMs: 2592000000, computerId: "test-computer" }),
       status: () => rec("web.status", [], { ...web }),
       setEnabled: (input: { enabled: boolean; lan?: boolean }) => {
         web = {
@@ -4300,6 +4332,11 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
         simMutate("simulator.stopRecording", [input], {}),
     },
     preview: {
+      webmcpTools: (input: unknown) => rec("preview.webmcpTools", [input], {
+        available: false, tools: [], skipped: 0, untrusted: true as const,
+      }),
+      webmcpInvoke: async () => { throw new Error("WebMCP fixture unavailable"); },
+      webmcpCancel: (input: unknown) => rec("preview.webmcpCancel", [input], { ok: true }),
       bind: (input: unknown) =>
         rec("preview.bind", [input], {
           url: "",
@@ -4353,6 +4390,11 @@ export function createFakeCoder(opts: FakeOptions = {}): FakeCoder {
           canGoBack: false,
           canGoForward: false,
           dataUrl: "data:image/png;base64,aaa",
+        }),
+      originalScreenshot: (input: unknown) =>
+        rec("preview.originalScreenshot", [input], {
+          dataUrl: "data:image/png;base64,full",
+          image: { width: 3200, height: 2000 },
         }),
       click: (input: unknown) =>
         rec("preview.click", [input], {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  FetchedModel,
   SidebarHostStatus,
   AutoApprove,
   ActivityItem,
@@ -113,6 +114,7 @@ import type {
   CrewIntegration,
   UpdateStatus,
   UsageReport,
+  UsageReportInput,
   VerifyResult,
   CommandRunResult,
   WorkflowTemplateInfo,
@@ -123,6 +125,7 @@ import type {
   ThreadSearchMessagesInput,
   ThreadSearchMessagesResult,
 } from "./shared/ipc";
+import { liveComputerHost, useComputerContext, useComputerWorkflows } from "./coder/computerContext";
 import { resolveCoderApi } from "./coderApi";
 import { isWebMode } from "./shared/wire";
 import { pushSidebarHosts } from "./remoteHosts";
@@ -143,6 +146,7 @@ import {
 } from "./bootSnapshot";
 import { detachedThreadId } from "./detachedWindow";
 import { prunePaneLayouts } from "./paneLayout";
+import { LIVE_MODELS_TTL_MS, withLiveModels } from "./liveModels";
 import { pruneComposerDrafts } from "./composerSession";
 import { createThreadDetailCache } from "./threadDetailCache";
 import { errorMessage } from "./coder/errorMessage";
@@ -161,6 +165,7 @@ import { useCoderWorkspace } from "./coder/useCoderWorkspace";
 import { useCoderThreadActions } from "./coder/useCoderThreadActions";
 import { useCoderRuns } from "./coder/useCoderRuns";
 import { useCoderThreadRemoval } from "./coder/useCoderThreadRemoval";
+const NO_PROVIDERS: ProviderInfo[] = [];
 
 const STATUS_POLL_MS = 60_000;
 /** Debounce on the localStorage boot-snapshot writes (#364). */
@@ -207,6 +212,8 @@ export interface UseCoderResult {
   providers: ProviderInfo[];
   /** Selected thread's computer/configuration; empty while its first catalog loads. */
   threadProviders: ProviderInfo[];
+  computer: ReturnType<typeof useComputerContext>;
+  localProviders: ProviderInfo[];
   /** Workflow templates loaded at startup; refreshed after save/remove. */
   workflows: WorkflowTemplateInfo[];
   /** Scheduled automations; refreshed after add/update/remove/runNow. */
@@ -245,6 +252,7 @@ export interface UseCoderResult {
     title?: string,
     projectId?: string,
     opts?: {
+      ownerProject?: ProjectInfo;
       worktree?: boolean;
       orchestrate?: boolean;
       teach?: boolean;
@@ -803,7 +811,7 @@ export interface UseCoderResult {
   /** Cross-thread newest-first activity feed. */
   listActivity: () => Promise<ActivityItem[]>;
   /** Per-day / provider / model usage ledger. */
-  listUsageByDay: () => Promise<UsageReport>;
+  listUsageByDay: (input?: UsageReportInput) => Promise<UsageReport>;
   listProviderLimits: () => Promise<ProviderUsage[]>;
   /** Receipt for the last unattended window (issue #323). */
   listDigest: (input?: { sinceMs?: number }) => Promise<DigestResult>;
@@ -959,7 +967,14 @@ export interface UseCoderResult {
    * Pass `{ throwOnError: true }` to surface a list failure (onboarding
    * Recheck); the previous list is still kept.
    */
+  refreshLocalProviders: () => Promise<void>;
+  /** `threadId` refreshes that thread's own catalog instead of the computer list. */
   refreshProviders: (options?: { throwOnError?: boolean; threadId?: string | null }) => Promise<void>;
+  /**
+   * Ask the provider's API for new models (providers.fetchModels) and merge
+   * them into `providers`. Throttled per provider; failures are silent.
+   */
+  refreshProviderModels: (providerId: string) => Promise<void>;
   projectById: Map<string, ProjectInfo>;
   /** Thin memory passthroughs; callers hold list/search state locally. */
   searchMemory: (input: {
@@ -1011,6 +1026,7 @@ export interface UseCoderResult {
   fusionSync: (input: FusionInput & { paths: string[] }) => Promise<FusionSyncResult>;
   /** Dedicated MCP CRUD; results are public redacted definitions only. */
   listMcpServers: () => Promise<McpServerDefinition[]>;
+  resolveMcpProposal: CoderApi["mcp"]["resolveProposal"];
   saveMcpServer: (input: McpServerSaveInput) => Promise<McpServerDefinition>;
   removeMcpServer: (input: { name: string }) => Promise<void>;
   setMcpEnabled: (input: {
@@ -1107,7 +1123,7 @@ export function useCoder(): UseCoderResult {
   const providerScopeRef = useRef(providerScope);
   providerScopeRef.current = providerScope;
   const threadProviders = providerThread
-    ? threadProviderCatalog?.scope === providerScope ? threadProviderCatalog.rows : []
+    ? threadProviderCatalog?.scope === providerScope ? threadProviderCatalog.rows : NO_PROVIDERS
     : providers;
   /** Last threads.get failure for the selected thread; retry bumps the nonce. */
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -1763,12 +1779,17 @@ export function useCoder(): UseCoderResult {
         setSidebarHosts(next);
         // Pushes missed while a computer was away are not replayed (#1831):
         // refetch the open thread when its computer comes back.
-        const openHost = detailRef.current?.thread.host?.key;
+        const openHost = threadsRef.current.find((t) => t.id === selectedRef.current)?.host
+          ?? (detailRef.current?.thread.id === selectedRef.current ? detailRef.current.thread.host : undefined);
         for (const h of next) {
           const back = h.status === "online" && !online.has(h.key);
           if (h.status === "online") online.add(h.key);
           else online.delete(h.key);
-          if (back && h.key === openHost) setDetailRetryNonce((n) => n + 1);
+          if (back && openHost && (h.key === openHost.key ||
+            h.routes?.some((route) => route.key === openHost.key) ||
+            (openHost.computerId && h.computerId === openHost.computerId))) {
+            setDetailRetryNonce((n) => n + 1);
+          }
         }
       }));
       unsubs.push(api.on("boot:ready", push));
@@ -1791,7 +1812,7 @@ export function useCoder(): UseCoderResult {
       return;
     }
     let cancelled = false;
-    setDetailError(null);
+    if (detailRef.current?.thread.id !== selectedThreadId) setDetailError(null);
     // Render-first (#364): paint the last-known transcript for this thread
     // immediately; the in-flight threads.get replaces it in one round-trip
     // (replaced wholesale, never merged, so a stale tail is fine). Skip when
@@ -1816,7 +1837,12 @@ export function useCoder(): UseCoderResult {
         );
       } catch (err) {
         if (!cancelled) {
-          setDetail(null);
+          // A disconnected host must not erase the last readable transcript
+          // or unmount its local composer draft. Never retain another thread.
+          const owner = threadsRef.current.find((t) => t.id === selectedThreadId)?.host;
+          setDetail((previous) => owner
+            ? previous?.thread.id === selectedThreadId ? previous : cached ?? null
+            : null);
           setDetailError(errorMessage(err));
         }
       }
@@ -1840,13 +1866,18 @@ export function useCoder(): UseCoderResult {
     return projects[0]?.id ?? null;
   }, [selectedThreadId, threads, projects]);
 
+  const computerHost = threads.find(t => t.id === selectedThreadId)?.host
+    ?? projects.find(p => p.id === selectedProjectId)?.host;
+  const currentComputerHost = liveComputerHost(computerHost, sidebarHosts);
+  const computer = useComputerContext(api, currentComputerHost, settings, providers);
+  const workflowComputer = useComputerWorkflows(api, currentComputerHost, workflows, workflowListError);
+
   const selectThread = useCallback((id: string | null) => {
     setSelectedThreadId(id);
   }, []);
 
   /** Re-run the detail fetch for the already-selected thread (error retry). */
   const retryDetail = useCallback(() => {
-    setDetailError(null);
     setDetailRetryNonce((n) => n + 1);
   }, []);
 
@@ -1894,6 +1925,7 @@ export function useCoder(): UseCoderResult {
     exportWorkflowToRepo,
   } = useCoderWorkflows({
     api,
+    workflowComputer,
     selectedThreadId,
     setWorkflows,
     setWorkflowListError,
@@ -2117,6 +2149,10 @@ export function useCoder(): UseCoderResult {
     [api, applyThreadUpdate],
   );
 
+  const refreshLocalProviders = useCallback(async () => {
+    try { setProviders(await api.providers.list()); } catch { /* Existing local snapshot remains usable. */ }
+  }, [api]);
+
   const refreshProviders = useCallback(
     async (options?: { throwOnError?: boolean; threadId?: string | null }) => {
       const target = options?.threadId ? threadsRef.current.find((t) => t.id === options.threadId) : null;
@@ -2125,6 +2161,7 @@ export function useCoder(): UseCoderResult {
       const scope = JSON.stringify([target?.id, target?.worktreePath, target?.host?.key, target?.projectId, target?.provider, target?.providerInstance]);
       const beforeSettings = settingsRef.current;
       try {
+        if (!target && computer.key) { computer.refresh(); return; }
         const rows = await api.providers.list(target ? { threadId: target.id } : undefined);
         if (request !== providerRefreshGen.current[destination] || settingsRef.current !== beforeSettings) return;
         if (target) {
@@ -2135,7 +2172,36 @@ export function useCoder(): UseCoderResult {
         if (options?.throwOnError) throw err;
       }
     },
-    [api],
+    [api, computer.key, computer.refresh],
+  );
+
+  const [liveModels, setLiveModels] = useState<Record<string, FetchedModel[]>>({});
+  const liveModelsAt = useRef(new Map<string, number>());
+  const refreshProviderModels = useCallback(
+    async (providerId: string) => {
+      // A remote computer's keys live on that host; its list stays as listed.
+      if (computer.key || !providerId) return;
+      const now = Date.now();
+      const last = liveModelsAt.current.get(providerId);
+      if (last !== undefined && now - last < LIVE_MODELS_TTL_MS) return;
+      liveModelsAt.current.set(providerId, now);
+      try {
+        const models = await api.providers.fetchModels({ provider: providerId });
+        setLiveModels((prev) => ({ ...prev, [providerId]: models }));
+      } catch {
+        // No key, no endpoint or offline: keep the current list.
+      }
+    },
+    [api, computer.key],
+  );
+  const providersWithLive = useMemo(
+    () => (computer.key ? computer.providers : withLiveModels(computer.providers, liveModels)),
+    [computer.key, computer.providers, liveModels],
+  );
+  // A thread's own catalog takes the same live models as its computer list.
+  const threadProvidersWithLive = useMemo(
+    () => (!providerThread ? providersWithLive : computer.key ? threadProviders : withLiveModels(threadProviders, liveModels)),
+    [providerThread, providersWithLive, computer.key, threadProviders, liveModels],
   );
 
   useEffect(() => {
@@ -2495,10 +2561,12 @@ export function useCoder(): UseCoderResult {
     api,
     projects,
     threads,
-    providers,
-    threadProviders,
-    workflows,
-    workflowListError,
+    providers: providersWithLive,
+    threadProviders: threadProvidersWithLive,
+    localProviders: providers,
+    computer,
+    workflows: workflowComputer.workflows,
+    workflowListError: workflowComputer.error,
     automations,
     selectedThreadId,
     selectThread,
@@ -2695,6 +2763,7 @@ export function useCoder(): UseCoderResult {
     files: filesApi,
     preview: api.preview,
     mentions: api.mentions,
+    resolveMcpProposal: api.mcp.resolveProposal,
     simulator: api.simulator,
     simulatorStatus,
     audioByThread,
@@ -2721,6 +2790,8 @@ export function useCoder(): UseCoderResult {
     downloadUpdate,
     applyUpdate,
     refreshProviders,
+    refreshProviderModels,
+    refreshLocalProviders,
     projectById,
     searchMemory,
     recentMemory,

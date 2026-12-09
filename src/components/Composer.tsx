@@ -145,7 +145,7 @@ import { useFileDrop } from "../useFileDrop";
 import { applyMention } from "../mention";
 import { isWebMode } from "../shared/wire";
 import {
-  getComposerBusyAction,
+  useComposerBusyAction,
   getLastReasoningEffort,
   getPasteCardsEnabled,
   setComposerBusyAction,
@@ -173,7 +173,7 @@ import { useSlashMenu } from "./composer/useSlashMenu";
 import { useEscapeInterrupt } from "./composer/useEscapeInterrupt";
 import { useTranscriptViewShortcuts } from "./composer/useTranscriptViewShortcuts";
 import { usePasteCards } from "./composer/usePasteCards";
-import { matchesBinding } from "../keybindings";
+import { bindingLabel, matchesBinding } from "../keybindings";
 import { dialogOpen } from "../app/useAppShortcuts";
 
 import styles from "./Composer.module.css";
@@ -264,6 +264,13 @@ export interface ComposerProps {
   /** "Compact first" escape hatch on the oversized-send warning, when native compaction is available. */
   onCompactFirst?: () => void | Promise<void>;
   /**
+   * Context tokens a send would re-read uncached (cold Claude resume). Set
+   * means confirm before sending; null/absent sends straight away.
+   */
+  coldResumeTokens?: number | null;
+  /** "Don't ask again" on the cold-resume confirm: persist the opt-out. */
+  onDontAskColdResume?: () => void;
+  /**
    * Tab under the card: editable workspace + base branch on a draft, a
    * read-only "where this runs" label once the thread has started.
    */
@@ -274,6 +281,8 @@ export interface ComposerProps {
    * attaches it to the card.
    */
   statusTab?: ReactNode;
+  /** Keep editing the local draft while its computer is unavailable. */
+  sendBlockedReason?: string | null;
   /** Hard lock (archived thread): nothing can be typed or started. */
   disabled?: boolean;
   /**
@@ -342,7 +351,7 @@ export interface ComposerProps {
    */
   onDelegate?: (providerId: string, task: string) => void | Promise<void>;
   /** Fired each time the model picker popover opens (provider list refresh). */
-  onModelPickerOpen?: () => void;
+  onModelPickerOpen?: (providerId?: string) => void;
   /** Start a signed-out provider's login in a terminal (#1501). */
   onProviderSignIn?: (providerId: string) => Promise<void>;
   placeholder?: string;
@@ -563,9 +572,12 @@ export const Composer = memo(function Composer({
   contextWindow = null,
   contextUsed = null,
   onCompactFirst,
+  coldResumeTokens = null,
+  onDontAskColdResume,
   workspaceStrip,
   statusTab,
   disabled = false,
+  sendBlockedReason = null,
   busy = false,
   onSend,
   onSendInBackground,
@@ -669,8 +681,8 @@ export const Composer = memo(function Composer({
     [threadId, syncHasPrompt, syncOverflow, onComposerActivity],
   );
   const writeDraft = useCallback(
-    (text: string, caret?: number) => {
-      setDraftText(threadId, text);
+    (text: string, caret?: number, persist = true) => {
+      if (persist) setDraftText(threadId, text);
       const el = textareaRef.current;
       if (el) {
         el.value = text;
@@ -691,9 +703,7 @@ export const Composer = memo(function Composer({
   const liveThreadIdRef = useRef(threadId);
   liveThreadIdRef.current = threadId;
   const [sending, setSending] = useState(false);
-  const [busyAction, setBusyAction] = useState<ComposerBusyAction>(
-    getComposerBusyAction,
-  );
+  const busyAction = useComposerBusyAction();
   const [localError, setLocalError] = useState<string | null>(null);
   /** Oversized-send inline confirm (#1797); null hides the banner. */
   const [sizeWarning, setSizeWarning] = useState<OversizedPromptWarning | null>(
@@ -703,6 +713,8 @@ export const Composer = memo(function Composer({
   // the exact same action/failLabel the first call bailed with — no reason
   // to re-render for data nothing visible reads.
   const sizeConfirmedRef = useRef(false);
+  /** Cold Claude resume confirm: shares pendingSendRef/sizeConfirmedRef. */
+  const [coldWarning, setColdWarning] = useState(false);
   const pendingSendRef = useRef<{
     action: (prompt: string) => void | Promise<void>;
     failLabel: string;
@@ -826,9 +838,9 @@ export const Composer = memo(function Composer({
   // mode changes. Adjusting during render drops it before paint, so the
   // focus restore cannot run after the textarea takes the new thread.
   const [menuGuardSeen, setMenuGuardSeen] = useState(
-    () => `${threadId}|${disabled || busy ? 1 : 0}|${ask ? 1 : 0}`,
+    () => `${threadId}|${disabled || busy || sendBlockedReason ? 1 : 0}|${ask ? 1 : 0}`,
   );
-  const menuGuard = `${threadId}|${disabled || busy ? 1 : 0}|${ask ? 1 : 0}`;
+  const menuGuard = `${threadId}|${disabled || busy || sendBlockedReason ? 1 : 0}|${ask ? 1 : 0}`;
   if (menuGuardSeen !== menuGuard) {
     setMenuGuardSeen(menuGuard);
     setOptionsOpen(false);
@@ -939,6 +951,11 @@ export const Composer = memo(function Composer({
     setLocalError,
   });
 
+  // Every way of opening the picker refreshes the current provider's models.
+  const openModelPicker = useCallback(
+    () => onModelPickerOpen?.(provider),
+    [onModelPickerOpen, provider],
+  );
   const {
     commandIndex,
     setCommandIndex,
@@ -958,7 +975,7 @@ export const Composer = memo(function Composer({
     setModeOpen,
     setEffortOpen,
     setOptionsOpen,
-    onModelPickerOpen,
+    onModelPickerOpen: openModelPicker,
     onSlashAction,
   });
   /** Last idle Esc; a second press within DOUBLE_ESC_MS rewinds (#478). */
@@ -974,6 +991,7 @@ export const Composer = memo(function Composer({
     pendingSendRef.current = null;
     sizeConfirmedRef.current = false;
     setSizeWarning(null);
+    setColdWarning(false);
     return () => {
       void cancelDictationRef.current();
     };
@@ -1013,7 +1031,10 @@ export const Composer = memo(function Composer({
   const selectedWorkflowName =
     workflows.find((w) => w.id === templateId)?.name ?? null;
 
+  const sendBlockedRef = useRef(sendBlockedReason);
+  sendBlockedRef.current = sendBlockedReason;
   const canSend =
+    !sendBlockedReason &&
     !disabled &&
     !sending &&
     (hasPrompt ||
@@ -1025,7 +1046,7 @@ export const Composer = memo(function Composer({
    * Everything that cannot be queued (workflow start, model, permission mode)
    * waits for the run to land; only the prompt and Send stay live while busy.
    */
-  const locked = disabled || busy;
+  const locked = disabled || busy || Boolean(sendBlockedReason);
   // #1806: the ghost only makes sense on an idle, empty draft — typing or a
   // new turn starting (locked flips true) hides it with no extra state.
   const suggestion = (nextPromptSuggestion || "").trim();
@@ -1335,7 +1356,7 @@ export const Composer = memo(function Composer({
    * line back if nothing replaced it.
    */
   const runShell = async (typed: string, command: string) => {
-    if (!onShell || disabled) return;
+    if (!onShell || disabled || sendBlockedRef.current) return;
     if (!command) {
       setLocalError("Type a command after !");
       return;
@@ -1358,6 +1379,7 @@ export const Composer = memo(function Composer({
     action: (prompt: string) => void | Promise<void>,
     failLabel: string,
   ) => {
+    if (sendBlockedRef.current) return;
     const typed = readDraft();
     const shellLine = onShell ? shellCommand(typed) : null;
     if (shellLine !== null) {
@@ -1372,7 +1394,7 @@ export const Composer = memo(function Composer({
     const prompt = await composeOutgoing(typed);
     // Attachments alone are a message (#1759): the runner gives the agent
     // a stand-in prompt and the transcript shows just the images.
-    if ((!prompt.trim() && attachments.length === 0) || disabled || sending)
+    if ((!prompt.trim() && attachments.length === 0) || disabled || sending || sendBlockedRef.current)
       return;
     if (!sizeConfirmedRef.current) {
       const estTokens = estimateTokens(
@@ -1388,11 +1410,18 @@ export const Composer = memo(function Composer({
         setSizeWarning(warning);
         return;
       }
+      // A queued/steered send while busy rides a warm session: no confirm.
+      if (coldResumeTokens != null && !busy) {
+        pendingSendRef.current = { action, failLabel };
+        setColdWarning(true);
+        return;
+      }
     }
     sizeConfirmedRef.current = false;
     setSending(true);
     setLocalError(null);
     setSizeWarning(null);
+    setColdWarning(false);
     try {
       await action(prompt);
       recordSent(threadId, typed);
@@ -1417,6 +1446,7 @@ export const Composer = memo(function Composer({
   const confirmOversizedSend = () => {
     const pending = pendingSendRef.current;
     pendingSendRef.current = null;
+    setColdWarning(false);
     setSizeWarning(null);
     if (!pending) return;
     sizeConfirmedRef.current = true;
@@ -1425,14 +1455,21 @@ export const Composer = memo(function Composer({
   const cancelOversizedSend = () => {
     pendingSendRef.current = null;
     setSizeWarning(null);
+    setColdWarning(false);
   };
   const compactFirstForOversizedSend = () => {
+    if (sendBlockedRef.current) return;
     pendingSendRef.current = null;
     setSizeWarning(null);
+    setColdWarning(false);
     void onCompactFirst?.();
   };
+  const sendColdAndStopAsking = () => {
+    onDontAskColdResume?.();
+    confirmOversizedSend();
+  };
 
-  const submitSend = () => {
+  const submitSend = (action: ComposerBusyAction = busyAction) => {
     if (!canSend) return;
     const jump = ask ? null : parseJumpCommand(readDraft());
     if (jump !== null && onJump) {
@@ -1477,20 +1514,9 @@ export const Composer = memo(function Composer({
       await onSend(
         prompt,
         attachments.length ? attachments : undefined,
-        canSteer && busyAction === "steer" ? { steer: true } : undefined,
+        canSteer && action === "steer" ? { steer: true } : undefined,
       );
     }, "Failed to start run");
-  };
-
-  const submitSteer = () => {
-    if (!canSend) return;
-    void runAction(async (prompt) => {
-      await onSend(
-        prompt,
-        attachments.length ? attachments : undefined,
-        { steer: true },
-      );
-    }, "Failed to steer");
   };
 
   const submitBackground = () => {
@@ -1637,7 +1663,8 @@ export const Composer = memo(function Composer({
     }
     recallIndexRef.current = next;
     const text = next == null ? "" : history[next]!;
-    writeDraft(text, text.length);
+    // Browsing sent prompts is transient until the user edits or sends one.
+    writeDraft(text, text.length, false);
     return true;
   };
 
@@ -1765,8 +1792,7 @@ export const Composer = memo(function Composer({
     }
     if (matchesBinding(e, "composer.steer")) {
       e.preventDefault();
-      if (canSteer) submitSteer();
-      else submitSend();
+      submitSend(canSteer && busyAction === "queue" ? "steer" : "queue");
       return;
     }
     if (matchesBinding(e, "composer.editLastQueued") && onEditLastQueued) {
@@ -2360,6 +2386,57 @@ export const Composer = memo(function Composer({
           </button>
         </div>
       )}
+      {coldWarning && coldResumeTokens != null && (
+        <div
+          className={styles.sizeWarning}
+          role="alert"
+          data-cold-resume-confirm=""
+        >
+          <span className={styles.errorText}>
+            Idle over an hour: this send re-reads ≈
+            {formatWindowSize(coldResumeTokens)} tokens of context without the
+            prompt cache.
+          </span>
+          <div className={styles.sizeWarningActions}>
+            {onCompactFirst && (
+              <button
+                type="button"
+                className={styles.sizeWarningBtn}
+                data-cold-resume-compact=""
+                onClick={compactFirstForOversizedSend}
+              >
+                Compact first
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.sizeWarningBtn}
+              data-cold-resume-send=""
+              onClick={confirmOversizedSend}
+            >
+              Send anyway
+            </button>
+            {onDontAskColdResume && (
+              <button
+                type="button"
+                className={styles.sizeWarningBtn}
+                data-cold-resume-dont-ask=""
+                onClick={sendColdAndStopAsking}
+              >
+                Send, don't ask again
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.sizeWarningBtn}
+              data-cold-resume-cancel=""
+              onClick={cancelOversizedSend}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       {sizeWarning && (
         <div
           className={styles.sizeWarning}
@@ -2614,7 +2691,8 @@ export const Composer = memo(function Composer({
                     setOptionsOpen(false);
                     // Providers were fetched once at boot; re-check so a CLI
                     // installed mid-session does not show "not installed".
-                    onModelPickerOpen?.();
+                    // Also asks the current provider's API for new models.
+                    onModelPickerOpen?.(provider);
                   }
                 }}
               >
@@ -3013,7 +3091,7 @@ export const Composer = memo(function Composer({
                                     type="button"
                                     className={styles.customModelBtn}
                                     title="Look for the CLI again"
-                                    onClick={() => onModelPickerOpen?.()}
+                                    onClick={openModelPicker}
                                   >
                                     Check again
                                   </button>
@@ -3627,9 +3705,8 @@ export const Composer = memo(function Composer({
                 type="button"
                 aria-pressed={busyAction === "queue"}
                 data-steer-action="queue"
-                title="Queue for when this run lands (⌘Enter)"
+                title={`Queue for when this run lands (${bindingLabel("composer.send")})`}
                 onClick={() => {
-                  setBusyAction("queue");
                   setComposerBusyAction("queue");
                 }}
               >
@@ -3639,9 +3716,8 @@ export const Composer = memo(function Composer({
                 type="button"
                 aria-pressed={busyAction === "steer"}
                 data-steer-action="steer"
-                title="Steer the live turn (⌘Enter). ⌘⇧Enter always steers."
+                title={`Steer the live turn (${bindingLabel("composer.send")}). ${bindingLabel("composer.steer")} uses the opposite action once.`}
                 onClick={() => {
-                  setBusyAction("steer");
                   setComposerBusyAction("steer");
                 }}
               >
@@ -3719,22 +3795,25 @@ export const Composer = memo(function Composer({
           <button
             type="button"
             className={styles.send}
-            aria-label="Send"
+            data-composer-send=""
+            data-busy={busy ? "" : undefined}
+            aria-label={busy ? canSteer && busyAction === "steer" ? "Steer live turn" : "Queue follow-up" : "Send"}
             disabled={!canSend}
             data-queues={busy && !(canSteer && busyAction === "steer") ? "" : undefined}
             title={
-              canSteer && busyAction === "steer"
-                ? "Steer the live turn (⌘Enter). ⌘⇧Enter also steers."
+              sendBlockedReason || (canSteer && busyAction === "steer"
+                ? `Steer the live turn (${bindingLabel("composer.send")}). ${bindingLabel("composer.steer")} queues once.`
                 : busy
                   ? canSteer
-                    ? "Queue for when this run lands (⌘Enter). ⌘⇧Enter steers. Esc stops the run."
+                    ? `Queue for when this run lands (${bindingLabel("composer.send")}). ${bindingLabel("composer.steer")} steers once. Esc stops the run.`
                     : "Queue for when this run lands (⌘Enter). ⌥Enter asks a side question. Esc stops the run."
                   : onSendInBackground
                     ? "Send (⌘Enter). ⌥Enter asks a side question. ⌘⌥Enter starts this in the background. ⌘S stashes the draft."
-                    : "Send (⌘Enter). ⌥Enter asks a side question. ⌘S stashes the draft."
+                    : "Send (⌘Enter). ⌥Enter asks a side question. ⌘S stashes the draft.")
             }
             onClick={() => submitSend()}
           >
+            {busy && <span>{canSteer && busyAction === "steer" ? "Steer" : "Queue"}</span>}
             <svg
               width="15"
               height="15"

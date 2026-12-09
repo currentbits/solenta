@@ -29,8 +29,36 @@ async function gitOutAsync(cwd, args, project, opts) {
 }
 
 /**
+ * True only for a genuine "this is not a repo" git failure: git's own
+ * message, or a missing directory/binary (ENOENT). Dubious ownership,
+ * timeouts, ssh failures and the rest are real errors to surface.
+ *
+ * @param {any} err
+ * @returns {boolean}
+ */
+function notARepo(err) {
+  if (err && err.code === "ENOENT") return true;
+  const text = `${(err && err.stderr) || ""}\n${(err && err.message) || ""}`;
+  return /not a git repository/i.test(text);
+}
+
+/**
+ * Message for a git failure that is not "not a repo": git's stderr without
+ * execFile's "Command failed: <argv>" prefix, or "timed out".
+ *
+ * @param {any} err
+ * @returns {string}
+ */
+function gitErrorText(err) {
+  if (err && err.killed) return "git timed out";
+  const raw = String((err && (err.stderr || err.message)) || err || "git failed");
+  return raw.replace(/^Command failed:[^\n]*\n?/, "").trim() || "git failed";
+}
+
+/**
  * @param {string | { path?: string, remoteHost?: string, remotePath?: string }} projectOrPath
  * @returns {{ isRepo: boolean, branch: string, dirty: boolean }}
+ * @throws when git fails for any reason other than "not a git repository"
  */
 async function gitStatus(projectOrPath) {
   const project =
@@ -49,8 +77,9 @@ async function gitStatus(projectOrPath) {
     if (inside !== "true") {
       return { isRepo: false, branch: "", dirty: false };
     }
-  } catch {
-    return { isRepo: false, branch: "", dirty: false };
+  } catch (err) {
+    if (notARepo(err)) return { isRepo: false, branch: "", dirty: false };
+    throw new Error(`Git failed in ${resolved}: ${gitErrorText(err)}`);
   }
 
   let branch = "";
@@ -132,6 +161,22 @@ async function gitFetch(cwd) {
   }
 }
 
+function originIdentity(url) {
+  const raw = String(url || "").trim();
+  const scp = raw.match(/^(?:[^@/\s]+@)?([^:/\s]+):([^/].*)$/);
+  try {
+    const parsed = new URL(scp && !raw.includes("://") ? `ssh://${scp[1]}/${scp[2]}` : raw);
+    if (!["http:", "https:", "ssh:", "git:"].includes(parsed.protocol)) return null;
+    const repoPath = parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+    if (!parsed.hostname || !repoPath) return null;
+    // The transport and credentials do not identify the repository. Keep
+    // nonstandard ports and the entire case-sensitive path, including groups.
+    const port = (parsed.protocol === "ssh:" && parsed.port === "22") ||
+      (parsed.protocol === "git:" && parsed.port === "9418") ? "" : parsed.port;
+    return `${parsed.hostname.toLowerCase()}${port ? `:${port}` : ""}/${repoPath}`;
+  } catch { return null; }
+}
+
 /**
  * owner/repo plus a web URL from a git remote URL, or null.
  * Handles scp-style ssh (git@host:owner/repo), ssh:// and http(s) URLs.
@@ -209,7 +254,7 @@ async function gitRepoInfo(cwd) {
   }
   const info = repoInfoFromRemote(remote);
   if (!info) return { ok: false };
-  return { ok: true, ...info, forge: await forgeKindOf(remote) };
+  return { ok: true, ...info, originIdentity: originIdentity(remote), forge: await forgeKindOf(remote) };
 }
 
 /**
@@ -297,11 +342,14 @@ async function gitPull(cwd) {
 
 module.exports = {
   gitOutAsync,
+  notARepo,
+  gitErrorText,
   gitStatus,
   parseRevListCount,
   gitSyncInfo,
   gitFetch,
   repoInfoFromRemote,
+  originIdentity,
   gitRepoInfo,
   summarizePullOutput,
   pullFailureReason,

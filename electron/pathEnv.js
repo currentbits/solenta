@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const os = require("node:os");
+const path = require("node:path");
 const { execFile, execFileSync } = require("node:child_process");
 
 /**
@@ -172,11 +173,19 @@ function captureLoginPath(env, execFn = execFileSync, platform = process.platfor
 
 /** @param {NodeJS.ProcessEnv} env */
 function loginShellCall(env) {
+  const shell = env.SHELL || "/bin/zsh";
+  // A DEBUG trap that echoes $BASH_COMMAND (or any rc hook printing the
+  // command) must not leak a marker: the markers are only ever assembled
+  // by printf, never spelled out in the command text.
+  const probe = "printf '__CODER_%s_BEGIN__%s__CODER_%s_END____CODER_%s_BEGIN__' PATH \"$PATH\" PATH ENV; env -0; printf '__CODER_%s_END__' ENV";
   return /** @type {const} */ ([
-    env.SHELL || "/bin/zsh",
+    shell,
     [
       "-lic",
-      `printf '%s' '${MARK_BEGIN}'"$PATH"'${MARK_END}${ENV_BEGIN}'; env -0; printf '%s' '${ENV_END}'`,
+      // The subshell keeps that trap (not inherited by `( )`) from echoing
+      // inside the env dump. fish reads `( )` as command substitution and
+      // has no DEBUG trap, so it runs the probe bare.
+      path.basename(shell) === "fish" ? probe : `(${probe})`,
     ],
     {
       encoding: "utf8",
@@ -286,6 +295,17 @@ let primed = null;
 /** @type {Promise<string[] | null> | null} */
 let refreshing = null;
 let refreshed = false;
+let retries = 0;
+let retryTimer = null;
+
+function stopLoginPathRefresh() {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  primed = null;
+  refreshing = null;
+  refreshed = false;
+  retries = 0;
+}
 
 /** @param {string} file @returns {string[] | null} */
 function readCachedPath(file) {
@@ -315,9 +335,7 @@ function readCachedPath(file) {
 function primeProcessPath(opts) {
   const env = opts.env || process.env;
   const platform = opts.platform || process.platform;
-  primed = null;
-  refreshing = null;
-  refreshed = false;
+  stopLoginPathRefresh();
   if (platform === "win32") {
     const r = enrichProcessPath({ env, platform });
     return { source: "win32", entries: r.entries };
@@ -345,11 +363,12 @@ function primeProcessPath(opts) {
 }
 
 /**
- * Start (once) the background login-shell capture. On success PATH becomes
+ * Start the background login-shell capture. On success PATH becomes
  * login + launch PATH + fallback dirs, exactly what enrichProcessPath built,
  * the cache is rewritten, and the rest of the login env is applied (not
  * cached: rc files often export tokens, and spawns await this anyway). On
- * failure the primed PATH stays. Never rejects.
+ * failure the primed PATH stays; retry up to ten times at 30 s intervals.
+ * Retries never block later spawns. Never rejects.
  *
  * @returns {Promise<string[] | null>}
  */
@@ -358,11 +377,16 @@ function refreshLoginPath() {
   if (!refreshing) {
     const p = primed;
     const sent = { ...p.env };
+    let captured = false;
+    clearTimeout(retryTimer);
+    retryTimer = null;
     refreshing = loginShellOutputAsync(p.env, p.execFn, p.platform)
       .then((out) => {
+        if (primed !== p) return null;
         applyLoginEnv(p.env, sent, parseLoginEnv(out || ""));
         const login = parseLoginPath(out || "");
         if (login) {
+          captured = true;
           p.env.PATH = mergePathEntries(
             login,
             p.launch,
@@ -378,7 +402,15 @@ function refreshLoginPath() {
       })
       .catch(() => null)
       .finally(() => {
+        if (primed !== p) return;
         refreshed = true;
+        if (!captured) {
+          refreshing = null;
+          if (retries++ < 10) {
+            retryTimer = setTimeout(() => { void refreshLoginPath(); }, 30_000);
+            retryTimer.unref?.();
+          }
+        }
       });
   }
   return refreshing;
@@ -404,6 +436,7 @@ module.exports = {
   enrichProcessPath,
   primeProcessPath,
   refreshLoginPath,
+  stopLoginPathRefresh,
   whenPathReady,
   captureLoginPath,
   captureLoginPathAsync,

@@ -10,7 +10,8 @@
  */
 import assert from "node:assert/strict";
 import { describe, it, afterEach } from "node:test";
-import { act, cloneElement, useState } from "react";
+import { act, cloneElement, useEffect, useState } from "react";
+import { syncTheme } from "../src/theme";
 import { inAct, mount, unmountAll } from "./support/dom.ts";
 import { createFakeCoder, installFakeCoder } from "./support/fakeCoder.ts";
 import { SettingsModal, type SettingsPane } from "../src/components/SettingsModal";
@@ -2495,6 +2496,39 @@ describe("SettingsModal panes", () => {
 });
 
 describe("SettingsModal Appearance (#651)", () => {
+  it("leaves OS appearance subscriptions to App when switching System back to Light", async () => {
+    const fake = createFakeCoder();
+    const initial = await fake.api.settings.get();
+    const original = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+    const listeners = new Set<(event: { matches: boolean }) => void>();
+    Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({
+      matches: false,
+      addEventListener(_type: string, cb: (event: { matches: boolean }) => void) { listeners.add(cb); },
+      removeEventListener(_type: string, cb: (event: { matches: boolean }) => void) { listeners.delete(cb); },
+    }) });
+    function Appearance() {
+      const [settings, setSettings] = useState(initial);
+      useEffect(() => syncTheme(settings.theme), [settings.theme]);
+      return modal({ settings, onSaveSettings: async (patch) => {
+        const next = await fake.api.settings.set(patch);
+        setSettings(next);
+        return next;
+      } });
+    }
+    try {
+      const m = await mount(<Appearance />);
+      await m.change(m.query("[data-theme-setting]"), "system");
+      assert.equal(listeners.size, 1, "one owner for system appearance");
+      await m.change(m.query("[data-theme-setting]"), "light");
+      assert.equal(listeners.size, 0, "Light stops following OS changes");
+      assert.equal(document.documentElement.getAttribute("data-theme"), "light");
+      m.unmount();
+    } finally {
+      if (original) Object.defineProperty(globalThis, "matchMedia", original);
+      else Reflect.deleteProperty(globalThis, "matchMedia");
+    }
+  });
+
   it("puts the theme control on General and saves the pick", async () => {
     const patches: Partial<AppSettings>[] = [];
     const m = await mount(
@@ -2525,7 +2559,12 @@ describe("SettingsModal Appearance (#651)", () => {
     assert.equal(select.value, "dark");
     await m.change(select, "light");
     assert.deepEqual(patches, [{ theme: "light" }]);
+    assert.ok(m.query("#theme-palette"), "General must expose the palette control");
+    await m.change(m.query("#theme-palette"), "midnight");
+    assert.equal(document.documentElement.getAttribute("data-palette"), "midnight");
+    assert.deepEqual(patches, [{ theme: "light" }], "palette previews are local display preferences");
     m.unmount();
+    assert.equal(document.documentElement.getAttribute("data-palette"), "solenta", "closing settings reverts the preview");
   });
 
   it("defaults the control to dark when settings.theme is absent", async () => {
@@ -4476,5 +4515,43 @@ describe("SettingsModal named Claude Ultracode profile", () => {
     assert.equal(patches[0].agentProfiles?.[0]?.reasoningEffort, "low");
     assert.equal(patches[0].agentProfiles?.[0]?.provider, "claude:work");
     m.unmount();
+  });
+});
+
+describe("SettingsModal owning computer", () => {
+  it("separates computer setup from browser access and agent links, with keyboard tabs", async () => {
+    const shell = await mount(<div />);
+    installFakeCoder(createFakeCoder());
+    shell.unmount();
+    try {
+      const m = await mount(modal({ initialPane: "connections" }));
+      assert.equal((m.query("#connection-panel-computers") as HTMLElement).hidden, false);
+      assert.equal((m.query("#connection-panel-browser") as HTMLElement).hidden, true);
+      const host = m.query("[data-connection-host]") as HTMLInputElement;
+      await m.type(host, "builder");
+      const browser = m.query("#connection-tab-browser") as HTMLButtonElement;
+      await m.click(browser);
+      assert.equal((m.query("#connection-panel-computers") as HTMLElement).hidden, true);
+      assert.equal((m.query("#connection-panel-browser") as HTMLElement).hidden, false);
+      await inAct(() => browser.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+      assert.equal(m.query("#connection-tab-agents")?.getAttribute("aria-selected"), "true");
+      await m.click(m.query("#connection-tab-computers"));
+      assert.equal((m.query("[data-connection-host]") as HTMLInputElement).value, "builder", "tab switching preserves setup draft");
+    } finally { delete (window as unknown as { coder?: unknown }).coder; }
+  });
+
+  it("keeps remote agent settings separate from local client panes", async () => {
+    const m = await mount(<SettingsModal open initialPane="connections" onClose={() => {}}
+      computer={{ label: "Build machine", remote: true, onChange: () => {} }}
+      settings={{ agentProfiles: [], providerInstances: [] } as AppSettings}
+      providers={[]} status={null}
+      providerApi={{ providers: { detectLocal: async () => [] } } as never}
+      onSaveSettings={async patch => patch as AppSettings} />);
+    assert.match(m.text(), /Credentials, models and profiles belong to Build machine/);
+    assert.ok(m.query('[data-settings-nav="providers"]'));
+    assert.ok(m.query('[data-settings-nav="agents"]'));
+    assert.equal(m.query('[data-settings-nav="connections"]'), null);
+    assert.equal(m.query('[data-connections]'), null);
+    assert.equal(m.query('[data-settings-nav="general"]'), null);
   });
 });

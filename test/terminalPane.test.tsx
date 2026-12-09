@@ -49,8 +49,11 @@ class FakeTerm implements XtermLike {
   finds: [string, boolean][] = [];
   hits = true;
   open() {}
-  write(d: string) {
+  write(d: string, cb?: () => void) {
     this.screen += d;
+    // Like xterm: a Device Attributes query is answered via onData while parsing.
+    if (d.includes("\x1b[c")) this.dataCb("\x1b[?1;2c");
+    cb?.();
   }
   reset() {
     this.screen = "";
@@ -100,6 +103,7 @@ function harness(over: Partial<TerminalApi> = {}) {
   const calls: { call: string; input: Record<string, unknown> }[] = [];
   const terms: FakeTerm[] = [];
   const listeners = new Set<(p: TerminalDataPush) => void>();
+  const reconnects = new Set<() => void>();
   const rec = <T,>(call: string, input: object, value: T | Promise<T>) => {
     calls.push({ call, input: input as Record<string, unknown> });
     return Promise.resolve(value);
@@ -108,7 +112,7 @@ function harness(over: Partial<TerminalApi> = {}) {
     open: (input) =>
       over.open ? (calls.push({ call: "open", input }), over.open(input)) : rec("open", input, state({ termId: input.termId ?? "1" })),
     write: (input) => rec("write", input, { ok: true }),
-    resize: (input) => rec("resize", input, { ok: true }),
+    resize: (input) => over.resize ? (calls.push({ call: "resize", input }), over.resize(input)) : rec("resize", input, { ok: true }),
     read: (input) => (over.read ? (calls.push({ call: "read", input }), over.read(input)) : rec("read", input, state())),
     list: (input) => (over.list ? over.list(input) : rec("list", input, [] as string[])),
     close: (input) => rec("close", input, state({ running: false })),
@@ -119,6 +123,10 @@ function harness(over: Partial<TerminalApi> = {}) {
     onData: (cb) => {
       listeners.add(cb);
       return () => listeners.delete(cb);
+    },
+    onReconnect: (cb) => {
+      reconnects.add(cb);
+      return () => reconnects.delete(cb);
     },
   };
   const load = async () => () => {
@@ -132,12 +140,198 @@ function harness(over: Partial<TerminalApi> = {}) {
         cb({ threadId: "t1", termId: "1", from: 0, data: "", cursor: 0, running: true, ...p });
       }
     });
-  return { api, load, calls, terms, push, listeners };
+  const reconnect = () => inAct(() => { for (const cb of reconnects) cb(); });
+  return { api, load, calls, terms, push, listeners, reconnect, reconnects };
 }
 
 const settle = () => inAct(() => new Promise((r) => setTimeout(r, 0)));
 
 describe("TerminalPane", () => {
+  it("refreshes mounted terminal colors when palette or contrast changes", async () => {
+    const h = harness();
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    const root = document.documentElement;
+    try {
+      await inAct(() => {
+        root.style.setProperty("--bg", "#102030");
+        root.setAttribute("data-palette", "midnight");
+      });
+      await settle();
+      assert.equal(h.terms[0].options.theme?.background, "#102030");
+      await inAct(() => {
+        root.style.setProperty("--bg", "#111010");
+        root.setAttribute("data-contrast", "high");
+      });
+      await settle();
+      assert.equal(h.terms[0].options.theme?.background, "#111010");
+      m.unmount();
+      const last = h.terms[0].options.theme;
+      root.setAttribute("data-palette", "forest");
+      await settle();
+      assert.equal(h.terms[0].options.theme, last, "disposed terminals stop observing colors");
+    } finally {
+      root.style.removeProperty("--bg");
+      root.removeAttribute("data-palette");
+      root.removeAttribute("data-contrast");
+    }
+  });
+
+  it("skips a trimmed control sequence through later pushes without losing cursor alignment", async () => {
+    const h = harness({ open: async () => state({ text: "tail", cursor: 4, sequenceState: 3 }) });
+    await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    assert.equal(h.terms[0].screen, "");
+    await h.push({ from: 4, data: "\x1b", cursor: 5 });
+    await h.push({ from: 5, data: "\\visible", cursor: 13 });
+    assert.equal(h.terms[0].screen, "visible");
+    assert.equal(h.calls.filter((c) => c.call === "write").length, 0);
+  });
+
+  it("retries a rejected or refused resize once and resends unchanged size on reconnect", async () => {
+    for (const reject of [false, true]) {
+      let fail = false;
+      const h = harness({ resize: async () => {
+        if (fail && reject) throw new Error("disconnected");
+        return { ok: !fail };
+      } });
+      const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+      await settle();
+      h.calls.length = 0;
+      fail = true;
+      await inAct(() => h.terms[0].resizeCb({ cols: 80, rows: 20 }));
+      await settle();
+      assert.equal(h.calls.filter((c) => c.call === "resize").length, 2);
+      fail = false;
+      await h.reconnect();
+      await settle();
+      assert.equal(h.calls.filter((c) => c.call === "resize").length, 3);
+      m.unmount();
+    }
+  });
+
+  it("does not retry an older grid or a disposed pane", async () => {
+    let rejectOld: (reason: Error) => void = () => {};
+    const h = harness({ resize: (s) => s.cols === 70 ? new Promise((_resolve, reject) => { rejectOld = reject; }) : Promise.resolve({ ok: true }) });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    h.calls.length = 0;
+    await inAct(() => h.terms[0].resizeCb({ cols: 70, rows: 20 }));
+    await inAct(() => h.terms[0].resizeCb({ cols: 80, rows: 20 }));
+    await inAct(() => rejectOld(new Error("old failure")));
+    await settle();
+    assert.equal(h.calls.filter((c) => c.call === "resize").length, 2);
+    await inAct(() => h.terms[0].resizeCb({ cols: 70, rows: 20 }));
+    m.unmount();
+    rejectOld(new Error("late failure"));
+    await settle();
+    assert.equal(h.calls.filter((c) => c.call === "resize").length, 3);
+  });
+
+  it("recovers final output and exit entirely missed during a connection outage", async () => {
+    const h = harness({
+      open: async () => state({ text: "old", cursor: 3 }),
+      read: async () => state({ text: "done", cursor: 7, running: false }),
+    });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.reconnect();
+    await settle();
+    assert.equal(h.terms[0].screen, "olddone");
+    assert.equal(m.query("[data-running]")?.getAttribute("data-running"), "false");
+    assert.deepEqual(h.calls.filter((c) => c.call === "read").map((c) => c.input), [
+      { threadId: "t1", termId: "1", since: 3 },
+    ]);
+    await unmountAll();
+    assert.equal(h.reconnects.size, 0);
+  });
+
+  it("recovers an exit without output at the same terminal cursor", async () => {
+    const h = harness({
+      open: async () => state({ text: "old", cursor: 3 }),
+      read: async () => state({ text: "", cursor: 3, running: false }),
+    });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.reconnect();
+    await settle();
+    assert.equal(h.terms[0].screen, "old");
+    assert.equal(m.query("[data-running]")?.getAttribute("data-running"), "false");
+  });
+
+  it("re-reads when another recovery arrives during an older read", async () => {
+    let finish!: (value: TerminalState) => void;
+    let reads = 0;
+    const h = harness({
+      open: async () => state({ text: "old", cursor: 3 }),
+      read: async () => ++reads === 1
+        ? new Promise<TerminalState>((resolve) => { finish = resolve; })
+        : state({ text: "!", cursor: 8, running: false }),
+    });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.reconnect();
+    await h.reconnect();
+    await inAct(() => finish(state({ text: "done", cursor: 7 })));
+    await settle();
+    assert.equal(reads, 2);
+    assert.equal(h.terms[0].screen, "olddone!");
+    assert.equal(m.query("[data-running]")?.getAttribute("data-running"), "false");
+  });
+
+  it("does not let a stale reset response erase newer pushed output", async () => {
+    let finish!: (value: TerminalState) => void;
+    let reads = 0;
+    const h = harness({
+      open: async () => state({ text: "old", cursor: 3 }),
+      read: async () => ++reads === 1
+        ? new Promise<TerminalState>((resolve) => { finish = resolve; })
+        : state({ text: "", cursor: 6 }),
+    });
+    await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.reconnect();
+    await h.push({ from: 3, data: "new", cursor: 6 });
+    await inAct(() => finish(state({ text: "old", cursor: 3, reset: true })));
+    await settle();
+    assert.equal(h.terms[0].screen, "oldnew");
+    assert.equal(reads, 2);
+  });
+
+  it("recovers output pushed before the initial terminal snapshot arrives", async () => {
+    let finish!: (value: TerminalState) => void;
+    const h = harness({
+      open: async () => new Promise<TerminalState>((resolve) => { finish = resolve; }),
+      read: async () => state({ text: "done", cursor: 7, running: false }),
+    });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.push({ from: 3, data: "done", cursor: 7, running: false });
+    await inAct(() => finish(state({ text: "old", cursor: 3 })));
+    await settle();
+    assert.equal(h.terms[0].screen, "olddone");
+    assert.equal(m.query("[data-running]")?.getAttribute("data-running"), "false");
+  });
+
+  it("does not revive a terminal when an older read races its exit push", async () => {
+    let finish!: (value: TerminalState) => void;
+    let reads = 0;
+    const h = harness({
+      open: async () => state({ text: "old", cursor: 3 }),
+      read: async () => ++reads === 1
+        ? new Promise<TerminalState>((resolve) => { finish = resolve; })
+        : state({ text: "", cursor: 3, running: false }),
+    });
+    const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    await h.reconnect();
+    await h.push({ from: 3, cursor: 3, running: false });
+    await inAct(() => finish(state({ text: "", cursor: 3, running: true })));
+    await settle();
+    assert.equal(m.query("[data-running]")?.getAttribute("data-running"), "false");
+    assert.equal(h.terms[0].screen, "old");
+  });
+
   it("opens at the xterm's size and paints the replayed scrollback", async () => {
     const h = harness({ open: async () => state({ text: "old\r\n$ ", cursor: 7 }) });
     const m = await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
@@ -150,6 +344,20 @@ describe("TerminalPane", () => {
     assert.equal(m.query("[data-running]")!.getAttribute("data-running"), "true");
   });
 
+  it("does not answer terminal queries in replayed output into the shell", async () => {
+    const h = harness({ open: async () => state({ text: "old\x1b[c$ ", cursor: 9 }) });
+    await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
+    await settle();
+    assert.equal(h.calls.some((c) => c.call === "write"), false, "replay reply was dropped");
+    await h.push({ from: 9, data: "\x1b[c", cursor: 12 });
+    await inAct(() => h.terms[0].dataCb("ls\r"));
+    assert.deepEqual(
+      h.calls.filter((c) => c.call === "write").map((c) => c.input.data),
+      ["\x1b[?1;2c", "ls\r"],
+      "live queries and keystrokes still reach the shell",
+    );
+  });
+
   it("sends raw keystrokes and resizes to the shell", async () => {
     const h = harness();
     await mount(<TerminalPane threadId="t1" api={h.api} load={h.load} />);
@@ -157,7 +365,7 @@ describe("TerminalPane", () => {
     await inAct(() => h.terms[0].dataCb("ls\r"));
     await inAct(() => h.terms[0].resizeCb({ cols: 120, rows: 40 }));
     assert.deepEqual(h.calls.find((c) => c.call === "write")?.input, { threadId: "t1", termId: "1", data: "ls\r" });
-    assert.deepEqual(h.calls.find((c) => c.call === "resize")?.input, {
+    assert.deepEqual(h.calls.filter((c) => c.call === "resize").at(-1)?.input, {
       threadId: "t1",
       termId: "1",
       cols: 120,
@@ -358,7 +566,7 @@ describe("TerminalPane", () => {
     await settle();
     assert.deepEqual(
       h.calls.filter((c) => c.call !== "list").map((c) => c.call),
-      ["open", "close", "open"],
+      ["open", "resize", "close", "open", "resize"],
     );
     assert.equal(h.terms[0].disposed, true);
     assert.equal(h.terms.length, 2);
