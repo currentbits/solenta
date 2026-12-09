@@ -11,6 +11,8 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const os = require("node:os");
+const { execFileSync } = require("node:child_process");
 
 const ROOT = path.join(__dirname, "..", "..");
 const ELECTRON_DIR = path.join(ROOT, "electron");
@@ -29,11 +31,10 @@ function packagedAllowlist(rel) {
 
 function electronThirdPartyRequires() {
   const ids = new Set();
-  for (const name of fs.readdirSync(ELECTRON_DIR)) {
-    if (!name.endsWith(".js")) continue;
-    const src = fs.readFileSync(path.join(ELECTRON_DIR, name), "utf8");
-    // require.resolve counts too: pdf-text.js import()s pdfjs by resolved path.
-    for (const m of src.matchAll(/require(?:\.resolve)?\(["']([^"']+)["']\)/g)) {
+  for (const file of fs.readdirSync(ELECTRON_DIR, { recursive: true })) {
+    if (!file.endsWith(".js") || file.split(path.sep).includes("test")) continue;
+    const src = fs.readFileSync(path.join(ELECTRON_DIR, file), "utf8");
+    for (const m of src.matchAll(/(?<![.\w])(?:require(?:\.resolve)?|import)\(["']([^"']+)["']\)/g)) {
       const id = m[1];
       if (id.startsWith(".") || id.startsWith("node:")) continue;
       const pkg = id.startsWith("@") ? id.split("/").slice(0, 2).join("/") : id.split("/")[0];
@@ -96,3 +97,19 @@ describe("packaged electron node_modules allowlist", () => {
     );
   });
 });
+
+for (const script of ["scripts/package-app.sh", "scripts/package-cross.sh", "scripts/package-server.sh"]) {
+  it(`${script} ships a loadable terminal parser outside the source checkout`, { skip: process.platform === "win32" }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "solenta-parser-package-"));
+    try {
+      const line = read(script).split("\n").find((line) => line.startsWith("rsync -a"));
+      assert.ok(line, `${script} copy command`);
+      const filters = [...line.matchAll(/--(include|exclude)='([^']*)'/g)].map((m) => `--${m[1]}=${m[2]}`);
+      execFileSync("rsync", ["-a", "--prune-empty-dirs", ...filters, ELECTRON_DIR + path.sep, dir + path.sep]);
+      execFileSync(process.execPath, ["-e", 'const assert = require("node:assert/strict"); const p = require("./terminalSequences.mjs"); assert.equal(p.skipPartialSequence(3, "title\\x07visible").text, "visible");'], { cwd: dir });
+      assert.equal(fs.existsSync(path.join(dir, "test")), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

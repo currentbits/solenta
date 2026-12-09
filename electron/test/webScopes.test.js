@@ -187,7 +187,7 @@ describe("bridge enforces scopes on the host", () => {
     const next = () =>
       inbox.length ? Promise.resolve(inbox.shift()) : new Promise((r) => waiters.push(r));
     ws.send(JSON.stringify({ kind: "auth", token }));
-    assert.deepEqual(await next(), { kind: "auth-ok" });
+    assert.deepEqual(await next(), { kind: "auth-ok", deviceId: TOKENS[token].id });
     let id = 0;
     const invoke = async (channel) => {
       ws.send(JSON.stringify({ kind: "invoke", id: ++id, channel, args: [] }));
@@ -226,6 +226,18 @@ describe("bridge enforces scopes on the host", () => {
     } finally {
       await s.close();
     }
+  });
+
+  it("read-only clients discover WebMCP but cannot invoke or cancel page tools", async () => {
+    const s = await listen();
+    try {
+      const reader = await client(s.url, "t-read");
+      assert.equal((await reader.invoke("preview:webmcpTools")).result, "ok");
+      assert.match((await reader.invoke("preview:webmcpInvoke")).error, /needs preview access/);
+      assert.match((await reader.invoke("preview:webmcpCancel")).error, /needs preview access/);
+      assert.deepEqual(s.called, ["preview:webmcpTools"]);
+      reader.ws.close();
+    } finally { await s.close(); }
   });
 
   it("terminal:data reaches only devices with terminal access", async () => {

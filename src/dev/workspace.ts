@@ -172,6 +172,11 @@ export function createWorkspace(): Pick<CoderApi, "servers" | "simulator" | "pre
       },
     },
     preview: {
+      async webmcpTools() {
+        return { available: false, tools: [], skipped: 0, untrusted: true as const };
+      },
+      async webmcpInvoke() { throw new Error("WebMCP requires the desktop Browser pane"); },
+      async webmcpCancel() { return { ok: true }; },
       async bind(_input: { threadId: string; webContentsId: number }): Promise<PreviewSnapshot> {
         return { url: "", title: "", canGoBack: false, canGoForward: false };
       },
@@ -212,6 +217,9 @@ export function createWorkspace(): Pick<CoderApi, "servers" | "simulator" | "pre
           canGoForward: false,
           dataUrl: "data:image/png;base64,aaa",
         };
+      },
+      async originalScreenshot(_input: { threadId: string }) {
+        return { dataUrl: "data:image/png;base64,aaa" };
       },
       async click(_input: { threadId: string; selector?: string; ref?: string }) {
         return { url: "", title: "", canGoBack: false, canGoForward: false, ok: true, completion: "done" as const };
@@ -269,6 +277,9 @@ export function createWorkspace(): Pick<CoderApi, "servers" | "simulator" | "pre
       },
       async setAudioMuted(input: { threadId: string; muted: boolean }) {
         return { ok: true, muted: Boolean(input.muted) };
+      },
+      async annotations() {
+        return { ok: true };
       },
     },
     devserver: {

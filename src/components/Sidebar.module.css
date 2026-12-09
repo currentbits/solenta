@@ -144,6 +144,13 @@
   text-align: left;
 }
 
+.scopeName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .scopeItem:hover,
 .scopeItem[data-scope-active="true"] {
   background: var(--card-hover);
@@ -502,6 +509,14 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* OS files dragged over the list: dropping folders adds them as projects. */
+.list[data-folder-drop="true"] {
+  outline: 1px dashed var(--accent);
+  outline-offset: -4px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 /*
@@ -1231,6 +1246,31 @@
   display: block;
 }
 
+.draftBadge {
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.draftBadge:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+.draftTip {
+  width: min(240px, 65vw);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.draftTip::before {
+  content: "";
+  position: absolute;
+  inset: -6px 0 auto;
+  height: 6px;
+}
+
 /* Pinned threads end with a gap, not a rule. */
 .pinnedDivider {
   display: none;
@@ -1906,8 +1946,20 @@
   color: var(--blue);
 }
 
+/* The scope menu spans the search row instead of hanging off the icon,
+   so long project names can't push it off the left edge. */
+.searchRow {
+  position: relative;
+}
+
 .searchRow .scopeMenuHost {
   flex: 0 0 auto;
+  position: static;
+}
+
+.searchRow .scopeMenuHost > .menu {
+  left: 0;
+  right: 0;
 }
 
 .filterBar {

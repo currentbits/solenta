@@ -131,8 +131,10 @@ const BY_SCOPE = {
     "devserver:status",
     "preview:info",
     "preview:screenshot",
+    "preview:originalScreenshot",
     "preview:snapshot",
     "preview:diagnostics",
+    "preview:webmcpTools",
     "speech:status",
   ],
   steer: [
@@ -297,12 +299,15 @@ const BY_SCOPE = {
     "preview:goForward",
     "preview:click",
     "preview:type",
+    "preview:webmcpInvoke",
+    "preview:webmcpCancel",
     "preview:viewport",
     // Inspect reads the guest DOM the user points at (#1193).
     "preview:inspect",
     "preview:cancelInspect",
     // Mute a thread's browser tab from the sidebar speaker icon (#1807).
     "preview:setAudioMuted",
+    "preview:annotations",
     "devserver:start",
     "devserver:stop",
   ],
@@ -360,9 +365,11 @@ const BY_SCOPE = {
   ],
   // Listed so the coverage test sees them classified; unlisted means full too.
   full: [
+    "app:claimStarPrompt",
     // mcp:save registers a command to spawn; pairing:* mints or approves tokens.
     "mcp:save",
     "mcp:installImport",
+    "mcp:resolveProposal",
     "mcp:pairXcode",
     // Opens the host's browser and listens on a host loopback port.
     "mcp:oauthConnect",
@@ -376,10 +383,20 @@ const BY_SCOPE = {
     "pairing:listConsents",
     "pairing:approveConsent",
     "pairing:denyConsent",
-    // Desktop-only already (ipc-web.js); a device must not mint or revoke devices.
+    // Enrollment and revocation require full owner access; server switches
+    // and direct reusable-token issuance also enforce desktop transport.
+    "app:cloudStatus",
+    "app:cloudLogin",
+    "app:cloudLogout",
+    "app:cloudComputers",
+    "app:cloudLink",
+    "app:cloudUnlink",
+    "app:cloudConnect",
     "web:status",
     "web:setEnabled",
     "web:addDevice",
+    "web:createEnrollment",
+    "web:enrollmentStatus",
     "web:revokeDevice",
     "web:setTailscale",
     "threads:purge",
@@ -395,6 +412,7 @@ const BY_SCOPE = {
     "app:openRemoteConnection",
     "app:forgetRemoteConnection",
     "app:installRemoteSolenta",
+    "app:manageRemoteServer",
     "app:setSidebarHosts",
     "app:answerSshPrompt",
     // Diagnostics zip (#1723): host logs + native save dialog; desktop only.
@@ -471,6 +489,15 @@ function allows(scopes, need) {
   return scopes.includes(need);
 }
 
+/** Enrollment can delegate fewer capabilities, never more than its grant. */
+function narrowScopes(granted, requested) {
+  if (requested === undefined) return sanitizeScopes(granted);
+  if (!Array.isArray(requested) || requested.length > SCOPES.length || requested.some(scope => !SCOPES.includes(scope))) throw new Error("Enrollment scopes are invalid.");
+  const scopes = sanitizeScopes(requested);
+  if (scopes.some(scope => !allows(granted, scope))) throw new Error("Enrollment cannot grant that access.");
+  return scopes;
+}
+
 function realOrNull(p) {
   try {
     return fs.realpathSync(p);
@@ -514,6 +541,7 @@ function argsAllowed(scopes, channel, ctx, args) {
 }
 
 module.exports = {
+  narrowScopes,
   argsAllowed,
   SCOPES,
   PRESETS,

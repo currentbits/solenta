@@ -239,6 +239,13 @@ function createWebAccess(deps) {
       host,
       port: opts.port ?? deps.defaultPort,
       authorize: (token) => devices.authorize(token),
+      reauthorize: (token, prior) => devices.authorize(token) || devices.authorizeEstablished(prior),
+      redeemEnrollment: (input) => {
+        const computerId = deps.getComputerId?.();
+        if (!computerId) throw new Error("Computer identity is unavailable. Create a new enrollment link after updating the host.");
+        if (input.computerId && input.computerId !== computerId) throw new Error("This enrollment link belongs to another computer.");
+        return { ...devices.redeemEnrollment(input), computerId };
+      },
     });
     return server;
   }
@@ -376,6 +383,16 @@ function createWebAccess(deps) {
       return devices.add(input);
     },
 
+    enrollmentStatus() {
+      return { computerId: deps.getComputerId?.() || null, devices: devices.list() };
+    },
+
+    createEnrollment(input) {
+      const computerId = deps.getComputerId?.();
+      if (!computerId) throw new Error("Computer identity is unavailable. Update the host before creating an enrollment link.");
+      return { ...devices.createEnrollment(input), computerId };
+    },
+
     /** Revoke, then drop that device's open sockets immediately. */
     async revokeDevice(input) {
       const device = devices.revoke(String((input && input.id) || ""));
@@ -400,6 +417,8 @@ function createWebAccess(deps) {
     isRunning() {
       return Boolean(server);
     },
+    address() { return server ? { host, port: server.port } : null; },
+    disconnect(id) { return server?.disconnect(id) ?? 0; },
   };
 }
 

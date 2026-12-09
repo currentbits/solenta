@@ -79,12 +79,15 @@ function makeCtx(deps) {
     openRemoteConnection: deps.openRemoteConnection,
     forgetRemoteConnection: deps.forgetRemoteConnection,
     installRemoteSolenta: deps.installRemoteSolenta,
+    manageRemoteServer: deps.manageRemoteServer,
     invokeRemote: deps.invokeRemote,
     hostHub: deps.hostHub || null,
     crewRelay: deps.crewRelay || null,
     peerLinks: deps.peerLinks || null,
     answerSshPrompt: deps.answerSshPrompt,
     webAccess: deps.webAccess || null,
+    cloud: deps.cloud || null,
+    cloudError: deps.cloudError || null,
     channels: deps.channels || null,
     getMcpFunnel:
       typeof deps.getMcpFunnel === "function"
