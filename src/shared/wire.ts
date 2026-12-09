@@ -1,3 +1,5 @@
+import type { RemoteComputerDescriptor } from "./ipc";
+
 /**
  * Wire protocol for Solenta Web (Tier 3): the SAME CoderApi channel map that
  * preload.js exposes over Electron IPC, carried over one WebSocket.
@@ -29,12 +31,14 @@
 
 /** Client → server. */
 export type WireClientMessage =
-  | { kind: "auth"; token: string }
+  | { kind: "auth"; token: string; computerId?: string; protocol?: number }
+  | { kind: "auth-update"; token: string; computerId: string }
   | { kind: "invoke"; id: number; channel: string; args: unknown[] };
 
 /** Server → client. */
 export type WireServerMessage =
-  | { kind: "auth-ok" }
+  | { kind: "auth-ok"; computer?: RemoteComputerDescriptor; deviceId?: string }
+  | { kind: "auth-updated"; computer: RemoteComputerDescriptor; deviceId: string }
   | { kind: "reply"; id: number; result?: unknown; error?: string }
   | { kind: "push"; channel: string; payload: unknown };
 
@@ -45,6 +49,7 @@ export const WIRE_PUSH_CHANNELS = [
   "thread:select",
   "project:select",
   "boot:ready",
+  "stayAwake:changed",
   // Terminal output (#1493). Web clients already run commands through
   // terminal:write; without this push the pane would never see output.
   "terminal:data",
