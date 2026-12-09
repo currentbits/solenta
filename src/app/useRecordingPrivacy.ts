@@ -77,8 +77,8 @@ export function useRecordingPrivacy(coder: UseCoderResult) {
         const result = await coder.listDigest(...args);
         return { ...result, runs: result.runs.filter((r) => visible(r.threadId)) };
       },
-      listUsageByDay: async () => {
-        const result = await coder.listUsageByDay();
+      listUsageByDay: async (...args: Parameters<UseCoderResult["listUsageByDay"]>) => {
+        const result = await coder.listUsageByDay(...args);
         return { ...result, threadsByDay: Object.fromEntries(Object.entries(result.threadsByDay).map(([day, rows]) => [day, Object.fromEntries(Object.entries(rows).filter(([id]) => visible(id)))])) };
       },
       api: {
