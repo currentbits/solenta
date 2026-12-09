@@ -117,6 +117,7 @@ git diff --quiet 2>/dev/null || BUILD_DIRTY="+dirty"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 RELEASE_TAG_JSON="null"
+CONNECT_ORIGIN_JSON="$(node -p "JSON.stringify(require('./package.json').connectOrigin || null)")"
 if [[ -n "$RELEASE_TAG" ]]; then
   RELEASE_TAG_JSON="\"${RELEASE_TAG}\""
 fi
@@ -127,6 +128,7 @@ cat > "$APP_DIR/package.json" <<EOF
   "productName": "Solenta",
   "version": "${VERSION}",
   "main": "electron/main.js",
+  "connectOrigin": ${CONNECT_ORIGIN_JSON},
   "buildSha": "${BUILD_SHA}${BUILD_DIRTY}",
   "buildTime": "${BUILD_TIME}",
   "channel": "${CHANNEL}",
@@ -141,11 +143,11 @@ if [[ "$PKG_NAME" != "solenta" ]]; then
   exit 1
 fi
 
-# electron/ .js sources, subdirectories included (electron/channels/, #1718),
+# electron/ JS sources, subdirectories included (electron/channels/, #1718),
 # tests excluded. A top-level-only copy silently dropped channels/ and every
 # packaged build died at boot on require("./channels/index.js").
 mkdir -p "$APP_DIR/electron"
-rsync -a --prune-empty-dirs --exclude='/test/' --include='*/' --include='*.js' --exclude='*' \
+rsync -a --prune-empty-dirs --exclude='/test/' --include='*/' --include='*.js' --include='*.mjs' --exclude='*' \
   electron/ "$APP_DIR/electron/"
 cp electron/speech-models.json "$APP_DIR/electron/speech-models.json"
 
@@ -162,7 +164,7 @@ cp electron/speech-models.json "$APP_DIR/electron/speech-models.json"
 # @lydell/node-pty-<platform>-<arch>; this bundle is arm64 only (see the
 # speech runtime below). pty.node + the executable spawn-helper are loose
 # Mach-O files, signed by the nested-binary walk at the end of this script.
-ROOT_NM_PKGS=(ws cross-spawn path-key shebang-command shebang-regex which isexe yauzl pend qrcode-generator @lydell/node-pty @lydell/node-pty-darwin-arm64 pdfjs-dist)
+ROOT_NM_PKGS=(ws jose cross-spawn path-key shebang-command shebang-regex which isexe yauzl pend qrcode-generator @lydell/node-pty @lydell/node-pty-darwin-arm64 pdfjs-dist)
 mkdir -p "$APP_DIR/node_modules"
 for pkg in "${ROOT_NM_PKGS[@]}"; do
   if [[ ! -d "node_modules/$pkg" ]]; then
@@ -201,7 +203,9 @@ cp core/package.json "$APP_DIR/core/package.json"
 # ../native/ios-simulator-helper/protocol.json at module load, and the
 # toolchain builds the Swift helper from this tree at runtime.
 mkdir -p "$APP_DIR/native"
-cp -R native/ios-simulator-helper "$APP_DIR/native/ios-simulator-helper"
+# Local Swift builds contain host binaries and absolute build paths.
+tar -C native --exclude=.build --exclude=.swiftpm -cf - ios-simulator-helper \
+  | tar -C "$APP_DIR/native" -xf -
 
 # memory-server: src + package.json + node_modules (for the SDK + embedder).
 # Supervisor resolves: path.join(appPath, "memory-server", "src", "index.js")

@@ -1,5 +1,7 @@
+import { pushSidebarHosts } from "./remoteHosts";
 import { captureComposerDraft, restoreComposerDraft } from "./composerSession";
 import { threadProjectMoveBlockReason } from "./threadActionMenu";
+import type { ProjectInfo } from "./shared/ipc";
 import type { MachineOption } from "./components/WorkspaceStrip";
 import {
   useCallback,
@@ -15,6 +17,7 @@ import { computerApi, liveComputerHost, useComputerContext } from "./coder/compu
 import { useCoder } from "./useCoder";
 import { addPrCommentToDraft } from "./prCommentContext";
 import type { PrListViewProps } from "./components/PrListView";
+import { StarPromptToast } from "./components/StarPromptToast";
 import { isDevBuild } from "./coderApi";
 import { demoProviderLimits } from "./providerUsageDemo";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -155,6 +158,9 @@ const SignInTerminal = lazyNamed(() =>
 );
 const OnboardingModal = lazyNamed(() =>
   import("./components/onboarding/OnboardingModal").then((m) => m.OnboardingModal),
+);
+const RunOnMachineSetup = lazyNamed(() =>
+  import("./components/RunOnMachineSetup").then((m) => m.RunOnMachineSetup),
 );
 const AddProjectPathModal = lazyNamed(() =>
   import("./components/AddProjectPathModal").then((m) => m.AddProjectPathModal),
@@ -441,6 +447,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     setStayAwakeMode,
     testWebhook,
     refreshProviders,
+    refreshProviderModels,
     refreshLocalProviders,
     projectById,
     searchMemory,
@@ -458,6 +465,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     fusionPlan,
     fusionSync,
     listMcpServers,
+    resolveMcpProposal,
     saveMcpServer,
     removeMcpServer,
     setMcpEnabled,
@@ -592,6 +600,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   const [memoryDraft, setMemoryDraft] = useState<DistilledMemory | null>(null);
   const clearMemoryDraft = useCallback(() => setMemoryDraft(null), []);
   const [chipError, setChipError] = useState<string | null>(null);
+  const [dropNotice, setDropNotice] = useState<string | null>(null);
   /** Discarded queued follow-up, handed back to the composer draft (#364, #1212). */
   const [queuedDraftRestore, setQueuedDraftRestore] =
     useState<ComposerProps["restoreDraft"]>(null);
@@ -983,6 +992,10 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
    * model are inherited for free by createThread (it reads the still-selected
    * draft); permission mode is not, so it is copied explicitly.
    */
+  // Stable for the memoized ThreadView. Save errors surface via settingsError.
+  const handleDontAskColdResume = useCallback(() => {
+    void saveSettings({ confirmColdClaudeResume: false }).catch(() => {});
+  }, [saveSettings]);
   const handleSendInBackground = useCallback(
     async (prompt: string, attachments?: AttachmentInfo[]) => {
       const draft = threadsRef.current.find((t) => t.id === selectedThreadId);
@@ -1129,12 +1142,12 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   projectsForMoveRef.current = projects;
 
   /**
-   * Run a draft on another machine (#1835), T3-style: the draft is recreated
+   * Run a draft on another machine (#1835): the draft is recreated
    * in that machine's copy of the repo, with its complete composer draft,
    * and the old draft is dropped. Threads never move once they have run.
    */
   const moveDraftToMachine = useCallback(
-    async (threadId: string, projectId: string) => {
+    async (threadId: string, projectId: string, ownerProject?: ProjectInfo) => {
       // Sidebar moves also reach this path, including threads that have run
       // without a worktree or CLI session. Check their actual history first.
       const source = await api.threads.peek(threadId, { limit: 1 });
@@ -1146,8 +1159,21 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       ) {
         throw new Error("Only an unstarted draft can move to another computer.");
       }
+      const [sourceRepo, destinationRepo] = await Promise.all([
+        api.git.repoInfo({ threadId }),
+        api.git.repoInfo({ projectId }),
+      ]);
+      if (!sourceRepo.ok || !sourceRepo.originIdentity || !destinationRepo.ok || !destinationRepo.originIdentity) {
+        throw new Error("Could not verify both repository origins. Configure origin on both checkouts and update Solenta on both computers, then retry.");
+      }
+      if (sourceRepo.originIdentity !== destinationRepo.originIdentity) {
+        throw new Error("Choose a checkout of the same repository, including its host and full group path. The original draft has been kept.");
+      }
       const saved = captureComposerDraft(threadId);
       const created = await createThread(draft.title || "New Thread", projectId, {
+        ownerProject,
+        inheritProvider: false,
+        orchestrate: false,
         worktree: Boolean(draft.pendingWorktree),
         baseBranch: draft.baseBranch ?? null,
       });
@@ -1155,6 +1181,9 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       restoreComposerDraft(created.id, saved);
       let deleted = false;
       try {
+        if (draft.pendingWorktree && draft.worktreeFromOrigin) {
+          await api.threads.setPendingWorktree({ threadId: created.id, worktree: true, fromOrigin: true });
+        }
         await api.threads.delete({ threadId });
         deleted = true;
         if (!await purgeThread(threadId)) throw new Error("Could not remove the original draft.");
@@ -1236,6 +1265,9 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
 
   const handleRegenerateOpenThread = useCallback(() => {
     if (!selectedThreadId) return;
+    // Same guard as the thread menu item: not while a turn is running.
+    const open = threadsRef.current.find((t) => t.id === selectedThreadId);
+    if (open?.status === "working") return;
     void regenerateTitle([selectedThreadId]);
   }, [regenerateTitle, selectedThreadId]);
 
@@ -1461,13 +1493,18 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     [selectedThreadId, forkThread],
   );
 
+  const dismissDropNotice = useCallback(() => setDropNotice(null), []);
   const dismissChipError = useCallback(() => {
     setChipError(null);
   }, []);
 
-  const handleModelPickerOpen = useCallback(() => {
-    void refreshProviders();
-  }, [refreshProviders]);
+  const handleModelPickerOpen = useCallback(
+    (providerId?: string) => {
+      void refreshProviders();
+      if (providerId) void refreshProviderModels(providerId);
+    },
+    [refreshProviders, refreshProviderModels],
+  );
 
 
   // Wrapped, not passed through: this one is bound straight to a button's
@@ -1585,21 +1622,26 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // ⌘⇧P / ⌘⇧A toggle pin and settle for the open thread (#1770). Both
-  // bindings use mod, so unlike plain-letter shortcuts they still fire while
+  // ⌘⇧P / ⌘⇧A toggle pin and settle for the open thread (#1770), ⌘⌥R
+  // regenerates its title. All bindings use mod, so unlike plain-letter shortcuts they still fire while
   // a text field is focused; only an open dialog blocks them.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || dialogOpen()) return;
       const pin = matchesBinding(e, "thread.togglePin");
       const settle = !pin && matchesBinding(e, "thread.toggleSettle");
-      if (!pin && !settle) return;
+      const retitle = !pin && !settle && matchesBinding(e, "thread.regenerateTitle");
+      if (!pin && !settle && !retitle) return;
       const threadId = selectedThreadId;
       const active = threadId
         ? threadsRef.current.find((t) => t.id === threadId)
         : undefined;
       if (!active) return;
       e.preventDefault();
+      if (retitle) {
+        handleRegenerateOpenThread();
+        return;
+      }
       if (pin) {
         handleSetPinned(active.id, !isPinned(active));
         return;
@@ -1616,7 +1658,13 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedThreadId, handleSetPinned, handleSetSettled, settings]);
+  }, [
+    selectedThreadId,
+    handleSetPinned,
+    handleSetSettled,
+    handleRegenerateOpenThread,
+    settings,
+  ]);
 
   // Close the center Changes panel when switching threads (old behavior).
   useEffect(() => {
@@ -1829,6 +1877,23 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     (selectedProjectId ? projectById.get(selectedProjectId) : undefined) ||
     null;
 
+  const threadHost = selectedThreadId
+    ? threads.find((t) => t.id === selectedThreadId)?.host ?? visibleDetail?.thread.host ?? project?.host
+    : undefined;
+  const threadComputer = threadHost ? sidebarHosts.find((h) => h.key === threadHost.key ||
+    h.routes?.some((r) => r.key === threadHost.key) ||
+    (threadHost.computerId && h.computerId === threadHost.computerId)) ?? {
+      key: threadHost.key, label: threadHost.label, status: "offline" as const,
+      error: "This computer is not connected in this window.",
+    } : null;
+  const reconnectThreadComputer = async () => {
+    const id = selectedThreadId;
+    if (threadComputer?.status !== "online") {
+      await pushSidebarHosts((hosts) => api.app.setSidebarHosts(hosts), undefined, { throwOnError: true });
+    }
+    if (selectedThreadIdRef.current === id) retryDetail();
+  };
+
   const inspectorSummary =
     view === "thread" && selectedThreadId
       ? (threads.find((t) => t.id === selectedThreadId) ?? null)
@@ -1884,30 +1949,36 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     projects,
   });
 
-  /** Machines the open draft can run on: this one and connected computers with the same repo. */
+  const [machineSetup, setMachineSetup] = useState<{
+    threadId: string; source: ProjectInfo; target: MachineOption; cloneUrl: string;
+  } | null>(null);
+  const sidebarHostsRef = useRef(sidebarHosts);
+  sidebarHostsRef.current = sidebarHosts;
   const draftMachines = useMemo(() => {
     const cur = visibleDetail?.thread;
-    if (!cur) return [];
-    const here = projects.find((p) => p.id === cur.projectId);
-    const slug = here?.slug?.toLowerCase();
-    if (!here || !slug || here.scratch || here.remoteHost) return [];
-    const seen = new Set<string>();
+    const here = projects.find((p) => p.id === cur?.projectId);
+    if (!here || here.scratch || here.remoteHost) return [];
+    const hosts = new Map<string, { label: string; status: string }>();
+    hosts.set("", { label: HERE_LABEL, status: "online" });
+    for (const p of projects) if (p.host) hosts.set(p.host.key, p.host);
+    for (const h of sidebarHosts) hosts.set(h.key, h);
     const out: MachineOption[] = [];
-    for (const p of projects) {
-      if (p.scratch || p.remoteHost || p.slug?.toLowerCase() !== slug) continue;
-      const machine = p.host?.key ?? "";
-      if (seen.has(machine) && p.id !== cur.projectId) continue;
-      seen.add(machine);
-      const status = p.host ? sidebarHosts.find((h) => h.key === p.host!.key)?.status ?? p.host.status : "online";
-      out.push({
-        projectId: p.id,
-        label: p.host?.label ?? HERE_LABEL,
-        current: p.id === cur.projectId,
-        online: status === "online",
-      });
+    for (const [hostKey, host] of hosts) {
+      const matches = projects.filter((p) => !p.scratch && !p.remoteHost &&
+        (p.host?.key ?? "") === hostKey && p.slug?.toLowerCase() === here.slug?.toLowerCase());
+      if (!matches.length) out.push({ hostKey, label: host.label, current: false, online: host.status === "online" });
+      for (const p of matches) out.push({ projectId: p.id, hostKey, path: p.path,
+        label: host.label, current: p.id === cur?.projectId, online: host.status === "online" });
     }
-    return out.sort((a, b) => Number(b.label === HERE_LABEL) - Number(a.label === HERE_LABEL));
+    return out;
   }, [visibleDetail?.thread, projects, sidebarHosts]);
+  const setupDraftMachine = async (threadId: string, target: MachineOption) => {
+    const draft = await api.threads.peek(threadId, { limit: 1 });
+    const source = projectsForMoveRef.current.find((p) => p.id === draft.thread.projectId);
+    if (!source) return;
+    const repo = await api.git.repoInfo({ threadId }).catch(() => null);
+    setMachineSetup({ threadId, source, target, cloneUrl: repo?.ok ? repo.webUrl : "" });
+  };
 
   const {
     handleImportCliSession,
@@ -1970,10 +2041,12 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
   /** PALETTE_ACTIONS plus "Stop all running threads" while any thread works. */
   const paletteActions = useMemo(
     () =>
-      workingCount > 0
-        ? PALETTE_ACTIONS
-        : PALETTE_ACTIONS.filter((a) => a.id !== "stop-all-threads"),
-    [workingCount],
+      PALETTE_ACTIONS.filter(
+        (a) =>
+          (a.id !== "stop-all-threads" || workingCount > 0) &&
+          (a.id !== "regenerate-title" || selectedThreadId != null),
+      ),
+    [workingCount, selectedThreadId],
   );
 
   const runPaletteAction = useCallback(
@@ -1992,6 +2065,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       else if (id === "add-project") handleAddProject();
       else if (id === "toggle-agents") toggleAgents();
       else if (id === "stop-all-threads") openStopAllConfirm();
+      else if (id === "regenerate-title") handleRegenerateOpenThread();
       else if (id === "reopen-pane") {
         window.dispatchEvent(new Event(REOPEN_PANE_EVENT));
       } else if (id === "fresh-agent-context") {
@@ -2015,6 +2089,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       handleAddProject,
       toggleAgents,
       openStopAllConfirm,
+      handleRegenerateOpenThread,
       restartAgentSession,
     freshAgentContext,
     ],
@@ -2097,6 +2172,30 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     [addProject],
   );
 
+  // Sidebar folder drop: only the Electron preload can turn a dropped File
+  // into an absolute path, so web mode gets no drop target.
+  const droppedPathOf = api.attachments.droppedFilePath;
+  const handleDropProjectFolders = useCallback(
+    (folders: File[], skipped: number) => {
+      if (skipped > 0) {
+        setDropNotice(
+          `Ignored ${skipped === 1 ? "1 file" : `${skipped} files`}: drop folders to add projects`,
+        );
+      }
+      const paths = folders
+        .map((f) => {
+          try {
+            return droppedPathOf?.(f) ?? "";
+          } catch {
+            return "";
+          }
+        })
+        .filter((p) => p.length > 0);
+      if (paths.length > 0) void addProjectPaths(paths);
+    },
+    [droppedPathOf, addProjectPaths],
+  );
+
   const pickProjectDirectory = useCallback(
     () => api.projects.pickDirectory(),
     [api],
@@ -2172,6 +2271,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
       !removeFailMessage &&
       !distillError &&
       !chipError &&
+      !dropNotice &&
       !backgroundToast
     ) {
       return null;
@@ -2238,6 +2338,15 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
             onDismiss={dismissChipError}
           />
         )}
+        {dropNotice && (
+          <ArchiveToast
+            docked
+            key={`drop-${dropNotice}`}
+            variant="error"
+            title={dropNotice}
+            onDismiss={dismissDropNotice}
+          />
+        )}
         {backgroundToast && (
           <ArchiveToast
             docked
@@ -2271,6 +2380,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     openBackgroundThread,
     dismissBackgroundToast,
     dismissChipError,
+    dropNotice,
+    dismissDropNotice,
   ]);
   // Only one of these is ever non-null at a time: the toast moves between
   // docks, it never renders twice.
@@ -2287,6 +2398,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     <PrHoverFetchContext.Provider value={prDetail}>
     <div className={styles.shell}>
       <ConnectionBanner />
+      <StarPromptToast enabled={!isWebMode() && !loading && !onboardingOpen && threads.length > 0}
+        blocked={settingsOpen || onboardingOpen || Boolean(archiveToastNode || backgroundToast)} claim={api.app.claimStarPrompt} />
       {computer.key && computer.error && !settingsOpen && <SettingsLoadNotice
         error={`${computer.label}: ${computer.error}`} loading={computer.loading}
         onRetry={async () => computer.refresh()} />}
@@ -2440,6 +2553,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         listCliSessions={listCliSessions}
         importCliSession={handleImportCliSession}
         onAddProject={handleAddProject}
+        onDropFolders={droppedPathOf ? handleDropProjectFolders : undefined}
         onRemoveProject={handleRemoveProject}
         onEditProject={setEditProjectId}
         projectError={error?.scope === "project" ? error.message : null}
@@ -2669,12 +2783,17 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         detail={visibleDetail}
         detailError={selectedThreadId ? detailError : null}
         onRetryDetail={retryDetail}
+        computer={threadComputer}
+        onReconnectComputer={reconnectThreadComputer}
+        onComputerConnections={() => { setEditRemoteSettings(false); openSettings("connections"); }}
         onLoadOlderMessages={loadOlderMessages}
         onEnsureFullHistory={ensureFullHistory}
         revealMessageId={revealMessageId}
         project={project}
         providers={providers}
         agentProfiles={agentSettings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
+        confirmColdResume={settings?.confirmColdClaudeResume !== false}
+        onDontAskColdResume={handleDontAskColdResume}
         workflows={workflows}
         hasProjects={projects.length > 0}
         onAddProject={handleAddProject}
@@ -2690,6 +2809,8 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onSetPendingWorktree={setPendingWorktree}
         draftMachines={draftMachines}
         onMoveDraftToMachine={moveDraftToMachine}
+        onSetupDraftMachine={setupDraftMachine}
+        onConnectComputer={() => { setEditRemoteSettings(false); openSettings("connections"); }}
         previousWorktree={previousWorktree}
         heroProjects={projects}
         onMoveDraftToProject={handleSetThreadProject}
@@ -2850,6 +2971,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onListDiscussionsForMention={listDiscussionsForMention}
         onIssueDetailForMention={issueDetailForMention}
         onDiscussionDetailForMention={discussionDetailForMention}
+        onResolveMcpProposal={isWebMode() ? undefined : resolveMcpProposal}
         simulator={simulator}
         simulatorStatus={simulatorStatus}
         devServerStatus={devServerStatus}
@@ -3075,6 +3197,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
           onTestWebhook={testWebhook}
           onShowOnboarding={showOnboarding}
           onOpenConnection={(input) => api.app.openRemoteConnection(input)}
+          cloudApi={api.app}
           onForgetConnection={(input) => api.app.forgetRemoteConnection(input)}
           onManageRemoteServer={(input) => api.app.manageRemoteServer(input)}
           onInstallSolenta={(input) => api.app.installRemoteSolenta(input)}
@@ -3166,6 +3289,23 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
           onCancel={() => setStopAllConfirmOpen(false)}
         />
         <Suspense fallback={null}>
+        {machineSetup && (
+          <RunOnMachineSetup
+            key={`${machineSetup.threadId}:${machineSetup.target.hostKey ?? ""}`}
+            {...machineSetup}
+            api={api}
+            addProject={addProject}
+            cloneProject={cloneProject}
+            onClose={() => setMachineSetup(null)}
+            assertOnline={() => {
+              const key = machineSetup.target.hostKey;
+              if (key && sidebarHostsRef.current.find((h) => h.key === key)?.status !== "online") {
+                throw new Error("This computer is offline. Reconnect it in Settings → Connections, then retry.");
+              }
+            }}
+            onMove={(project) => moveDraftToMachineRef.current(machineSetup.threadId, project.id, project)}
+          />
+        )}
         {addPathOpen && (
           <AddProjectPathModal
             onClose={() => setAddPathOpen(false)}
