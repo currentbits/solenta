@@ -67,9 +67,7 @@ function fakeElectron(loaded) {
   return { BrowserWindow, shell: {}, dialog: {} };
 }
 
-function git(cwd, args) {
-  execFileSync("git", args, { cwd, stdio: "ignore" });
-}
+const { git } = require("./support/git.js");
 
 async function waitFor(check, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
@@ -243,8 +241,12 @@ describe("hostHub × real remote Solenta Web host", () => {
     };
     workers = createRemoteWorkers({ store: leadStore, hub: leadHub, runner: leadRunner, deliver: (input) => delivered.push(input) });
     try {
+      const registeredProjects = store.getProjects();
+      store.setProjects([]);
       leadHub.setHosts([{ host: "me@box", remotePort: 4620, label: "Box" }]);
-      await waitFor(() => leadHub.list()[0].status === "online" && leadHub.projectsOf("me@box:4620").length > 0);
+      await waitFor(() => leadHub.list()[0].status === "online" && leadHub.threadsOf("me@box:4620").length > 0);
+      assert.deepEqual(leadHub.projectsOf("me@box:4620"), []);
+      store.setProjects(registeredProjects);
 
       const handlers = createToolHandlers({
         store: leadStore,

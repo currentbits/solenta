@@ -15,10 +15,10 @@ async function waitFor(check, timeoutMs = 5_000) {
 }
 
 /** A stand-in remote Solenta Web host: auth + invoke + push. */
-async function fakeHost({ token = "tok", threads = [], projects = [], computerId } = {}) {
+async function fakeHost({ token = "tok", threads = [], projects = [], computerId, onAuth, onInvoke } = {}) {
   const server = http.createServer();
   const wss = new WebSocketServer({ server, path: "/ws" });
-  const state = { threads, projects, calls: [], sockets: new Set() };
+  const state = { threads, projects, calls: [], credentials: [], sockets: new Set() };
   wss.on("connection", (ws) => {
     let authed = false;
     ws.on("message", (raw) => {
@@ -27,7 +27,13 @@ async function fakeHost({ token = "tok", threads = [], projects = [], computerId
         if (msg.kind !== "auth" || msg.token !== token) return ws.close(4401);
         authed = true;
         state.sockets.add(ws);
+        onAuth?.();
         ws.send(JSON.stringify({ kind: "auth-ok", ...(computerId ? { computer: { kind: "solenta", computerId, protocol: { min: 1, max: 1 }, runtimeKind: "server" } } : {}) }));
+        return;
+      }
+      if (msg.kind === "auth-update") {
+        state.credentials.push(msg.token);
+        ws.send(JSON.stringify({ kind: "auth-updated", computer: { kind: "solenta", computerId, protocol: { min: 1, max: 1 }, runtimeKind: "server" } }));
         return;
       }
       state.calls.push({ channel: msg.channel, args: msg.args });
@@ -37,6 +43,7 @@ async function fakeHost({ token = "tok", threads = [], projects = [], computerId
       else if (msg.channel === "threads:get") result = { thread: state.threads.find((t) => t.id === msg.args[0]), messages: [] };
       else if (msg.channel === "threads:create") result = { id: "r-new", projectId: msg.args[0].projectId, title: "new" };
       else if (msg.channel === "boom") return ws.send(JSON.stringify({ kind: "reply", id: msg.id, error: "remote failed" }));
+      else if (onInvoke) result = onInvoke(msg.channel, msg.args);
       ws.send(JSON.stringify({ kind: "reply", id: msg.id, result }));
     });
     ws.on("close", () => state.sockets.delete(ws));
@@ -76,6 +83,17 @@ function makeHub(remote, overrides = {}) {
   return { hub, pushes, changed: () => changed, tunnels: () => tunnels };
 }
 
+function workersFor(hub) {
+  const { createRemoteWorkers } = require("../remoteWorkers.js");
+  const lead = { id: "lead", projectId: "local-project" };
+  const store = {
+    getThreads: () => [lead], getThread: () => lead,
+    getProject: () => ({ slug: "acme/rocket" }),
+    updateThread: (_id, patch) => Object.assign(lead, patch), saveNow() {},
+  };
+  return { lead, workers: createRemoteWorkers({ store, hub, deliver() {} }) };
+}
+
 const LOCAL = [{ id: "l1", projectId: "lp", title: "local" }];
 const HOST = { host: "me@box", remotePort: 4620, label: "Box" };
 
@@ -85,6 +103,34 @@ describe("hostHub", () => {
   afterEach(async () => {
     for (const fn of cleanup.reverse()) await fn();
     cleanup = [];
+  });
+
+  it("resolves a linked name when the same route has a different sidebar label", async () => {
+    const remote = await fakeHost({ computerId: "computer-one", projects: [{ id: "rp", slug: "acme/rocket" }] });
+    const origin = `http://127.0.0.1:${remote.port}`;
+    const { hub } = makeHub(remote, {
+      openTunnel: async () => ({ child: { backPort: remote.port, kill() {} }, token: "tok", descriptor: { kind: "solenta", computerId: "computer-one", protocol: { min: 1, max: 1 }, runtimeKind: "server" } }),
+    });
+    cleanup.push(() => remote.close(), () => hub.close());
+    hub.setPeers([{ url: `${origin}/`, label: "AgentOS", token: "tok", computerId: "computer-one" }]);
+    hub.setHosts([{ url: origin, label: "generated-hostname", remotePort: remote.port }]);
+    await waitFor(() => hub.list()[0]?.status === "online");
+    const { workers, lead } = workersFor(hub);
+    await workers.fork({ lead, host: " agentos ", prompt: "go" });
+    assert.equal(remote.state.calls.find((c) => c.channel === "threads:create").args[0].projectId, "rp");
+    hub.setPeers([{ url: origin, label: "Wrong computer", token: "tok", computerId: "computer-other" }]);
+    await assert.rejects(workers.fork({ lead, host: "Wrong computer", prompt: "go" }), /No computer called/);
+    hub.setPeers([]);
+    await assert.rejects(workers.fork({ lead, host: "AgentOS", prompt: "go" }), /No computer called/, "unlink removes the alias without removing the sidebar route");
+  });
+
+  it("rejects a name shared by different computers instead of picking the first", async () => {
+    const { hub } = makeHub({}, { openTunnel: async () => { throw new Error("offline"); } });
+    cleanup.push(() => hub.close());
+    hub.setHosts([{ ...HOST, label: "Same" }, { host: "other", remotePort: 4620, label: "Same" }]);
+    const { workers, lead } = workersFor(hub);
+    await assert.rejects(workers.fork({ lead, host: "same", prompt: "go" }), /more than one computer/i);
+    await assert.rejects(workers.fork({ lead, host: "me@box:4620", prompt: "go" }), /offline|connecting/);
   });
 
   it("rejects unknown explicit owners with zero hosts and never calls local", async () => {
@@ -335,6 +381,27 @@ describe("hostHub", () => {
     await assert.rejects(hub.route("fs:browse", [{ path: "~", onHost: "gone:1" }], async () => null), /no longer in the sidebar/);
   });
 
+  for (const channel of ["projects:add", "projects:clone"]) {
+    it(`routes a new thread to its freshly prepared checkout after ${channel}`, async () => {
+      const remote = await fakeHost({ onInvoke: (called) => called === channel
+        ? { id: "fresh-project", path: "/srv/rocket", slug: "acme/rocket" } : undefined });
+      const { hub } = makeHub(remote);
+      cleanup.push(() => remote.close(), () => hub.close());
+      hub.setHosts([HOST]);
+      await waitFor(() => hub.list()[0]?.status === "online");
+      const hostKey = "me@box:4620";
+      const args = channel === "projects:add"
+        ? ["/srv/rocket", { onHost: hostKey, requireExistingRepo: true }]
+        : [{ url: "https://github.com/acme/rocket", parentDir: "/srv", onHost: hostKey }];
+      const project = await hub.route(channel, args, () => assert.fail("ran locally"));
+      assert.equal(project.host.key, hostKey);
+      if (channel === "projects:add") assert.deepEqual(remote.state.calls.at(-1).args, ["/srv/rocket", { requireExistingRepo: true }]);
+      const draft = await hub.route("threads:create", [{ projectId: project.id, title: "Draft" }], () => assert.fail("created locally"));
+      assert.equal(draft.host.key, hostKey);
+      assert.equal(remote.state.calls.at(-1).args[0].projectId, project.id);
+    });
+  }
+
   it("applies the host's row-patch pushes and refetches on a gap", async () => {
     const remote = await fakeHost({ threads: [{ id: "r1", projectId: "rp", title: "a" }] });
     const { hub, pushes } = makeHub(remote);
@@ -479,4 +546,55 @@ describe("applyListPush", () => {
     assert.equal(applyListPush([a], { seq: 3, base: 1, upserts: [], removedIds: [] }, 2), null);
     assert.equal(applyListPush([a], { seq: 3, base: 2, upserts: [{ id: "new" }], removedIds: [] }, 2), null);
   });
+});
+
+
+it("cloud sidebar routes rotate credentials in place and disappear on account sign-out", async () => {
+  const remote = await fakeHost({ computerId: "computer-one", threads: [{ id: "cloud-thread", projectId: "rp" }] });
+  let accountId = "user_test", listener, unsubscribed = 0, opens = 0;
+  const { hub } = makeHub(remote, { canUseCloudRoute: ref => ref.accountId === accountId,
+    openTunnel: async input => {
+      opens++;
+      assert.equal(input.cloud.accountId, "user_test");
+      return { child: { backPort: remote.port, kill() {} }, token: "tok",
+        descriptor: { kind: "solenta", computerId: "computer-one", protocol: { min: 1, max: 1 }, runtimeKind: "server" },
+        subscribeCredentials: fn => { listener = fn; return () => { unsubscribed++; }; } };
+    } });
+  try {
+    hub.setHosts([{ ...HOST, cloud: { accountId: "other_user", computerId: "computer-other" } },
+      { ...HOST, computerId: "computer-one", cloud: { accountId: "user_test", computerId: "computer-one" } }]);
+    await waitFor(() => hub.mergeThreads([]).length === 1);
+    assert.equal(hub.list()[0].key, "cloud:user_test:computer-one");
+    listener({ token: "rotated", computerId: "computer-one", deviceId: "device-one" });
+    await waitFor(() => remote.state.credentials.length === 1);
+    assert.equal(remote.state.credentials[0], "rotated");
+    assert.equal(opens, 1);
+    assert.equal((await hub.invoke(hub.list()[0].key, "threads:get", ["cloud-thread"])).thread.id, "cloud-thread");
+    accountId = null; hub.refreshCloudRoutes();
+    assert.deepEqual(hub.list(), []);
+    assert.equal(hub.mergeThreads([]).length, 0);
+    assert.equal(unsubscribed, 1);
+  } finally { hub.close(); await remote.close(); }
+});
+
+
+it("a cloud route flushes rotation during auth and uses narrowed saved scopes on reconnect", async () => {
+  let update;
+  const remote = await fakeHost({ computerId: "computer-one", threads: [{ id: "remote-one", projectId: "rp" }], onAuth: () => update?.({ token: "rotated", computerId: "computer-one", deviceId: "device-one" }) });
+  const attempts = [];
+  const { hub } = makeHub(remote, { openTunnel: async input => {
+    attempts.push(input.cloud.scopes);
+    return { child: { backPort: remote.port, kill() {} }, token: "tok", descriptor: { kind: "solenta", computerId: "computer-one", protocol: { min: 1, max: 1 }, runtimeKind: "server" },
+      subscribeCredentials: listener => { update = listener; return () => { update = null; }; } };
+  } });
+  try {
+    const route = { ...HOST, computerId: "computer-one", cloud: { accountId: "user_test", computerId: "computer-one", scopes: ["full"] } };
+    hub.setHosts([route]);
+    await waitFor(() => hub.mergeThreads([]).length === 1 && remote.state.credentials.length > 0);
+    assert.equal(remote.state.credentials[0], "rotated");
+    hub.setHosts([{ ...route, cloud: { ...route.cloud, scopes: ["read"] } }]);
+    remote.dropAll();
+    await waitFor(() => attempts.length > 1);
+    assert.deepEqual(attempts.at(-1), ["read"]);
+  } finally { hub.close(); await remote.close(); }
 });

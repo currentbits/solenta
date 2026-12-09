@@ -52,6 +52,8 @@ export type FilePreview =
   | { kind: "text"; size: number; text: string }
   | { kind: "image"; size: number; dataUrl: string }
   | { kind: "binary"; size: number }
+  /** Raw bytes as base64 for the renderer's pdf.js viewer (#1938). */
+  | { kind: "pdf"; size: number; data: string }
   | { kind: "tooLarge"; size: number };
 
 /**
@@ -64,6 +66,8 @@ export interface RemoteComputerDescriptor {
   computerId: string;
   protocol: { min: number; max: number };
   runtimeKind: "server" | "desktop";
+  platform?: string;
+  arch?: string;
   version?: string;
   releaseTag?: string;
   buildSha?: string;
@@ -163,7 +167,7 @@ export interface ProjectInfo {
   defaultMergeMethod?: MergeMethod | null;
   /**
    * User override (#610): a path relative to the project checkout. Absent
-   * means Automatic (detect from favicon / t3.json / HTML). Never an
+   * means Automatic (detect from favicon / solenta.json / HTML). Never an
    * absolute path.
    */
   iconPath?: string;
@@ -489,6 +493,8 @@ export interface FusionSyncResult {
 
 /** Optional remotes for projects.add. Empty/absent = local project. */
 export interface AddProjectOptions {
+  /** Refuse missing/non-repository paths instead of creating them. */
+  requireExistingRepo?: boolean;
   remoteHost?: string;
   remotePath?: string;
   /** Another Solenta host in the sidebar (#1819): run there, by host key. */
@@ -1308,10 +1314,12 @@ export interface ThreadInfo {
   /**
    * Suggested-work chips (issue #550): out-of-scope findings the agent
    * offered as one-click follow-up work. Written only by the coder-threads
-   * MCP tool `work_suggest`; resolved by threads.resolveSuggestion. Absent
-   * until an agent suggests something.
+   * MCP tool `work_suggest`; resolved by threads.resolveSuggestion or the
+   * agent's `work_dismiss` tool. Absent until an agent suggests something.
    */
   suggestions?: WorkSuggestion[];
+  /** Inert connector changes awaiting review on the owning desktop. */
+  mcpProposals?: McpProposal[];
   /**
    * Spec mode (issue #269): the thread writes three gated artifacts before it
    * writes code. Absent = normal thread. Set by threads.startSpec, advanced
@@ -2095,7 +2103,35 @@ export type UsageThreadsByDay = Record<
 export interface UsageReport {
   byDay: UsageByDay;
   threadsByDay: UsageThreadsByDay;
+  /** Read-only CLI scan provenance; never part of the spend ledger. */
+  cli?: {
+    files: number;
+    skippedFiles: number;
+    skippedRecords: number;
+    partial: boolean;
+    unpricedModels: string[];
+    /** Logs read before that vanished, or vanished mid-scan: their history is gone. */
+    missingFiles?: number;
+    /** Files re-read from the start because they were truncated or rewritten. */
+    rereadFiles?: number;
+    scope?: "cli" | "external";
+    /** "external": responses left out because a Solenta thread ran them. */
+    solentaResponses?: number;
+    /** Per-response CLI-reported USD (older Claude Code logs). Never a subscription charge. */
+    reportedCostUsd?: number;
+    /** API-rate estimate from the user's model prices. Never a subscription charge. */
+    estimatedCostUsd?: number;
+    /** Every local home that can be scanned; `selected` ones were. */
+    homes?: Array<{ id: string; provider: string; label: string; selected: boolean }>;
+  };
 }
+
+/**
+ * "solenta": the spend ledger. "external": Claude/Codex session logs minus
+ * responses Solenta ran (addable to "solenta"). "cli": every session log,
+ * overlapping "solenta". `homes` picks local homes by id; omitted = all.
+ */
+export interface UsageReportInput { scope?: "solenta" | "cli" | "external"; homes?: string[] }
 
 /**
  * One provider-reported quota window (5-hour, weekly, …).
@@ -2596,6 +2632,8 @@ export type GitRepoInfo =
       owner: string;
       repo: string;
       webUrl: string;
+      /** Credential-free origin hostname and full repository path. */
+      originIdentity?: string | null;
       /** Forge that drives PRs for this origin (#456); null = none. */
       forge?: SourceControlProviderKind | null;
     }
@@ -2944,6 +2982,8 @@ export interface TerminalState {
   text: string;
   /** The caller's cursor was missing or scrolled out; `text` replaces all. */
   reset: boolean;
+  /** ANSI parser state at the retained buffer's start; absent on older hosts. */
+  sequenceState?: number;
   startedAt: number;
   /** The shell is still running in a checkout the thread has since left. */
   staleRoot: boolean;
@@ -3018,6 +3058,29 @@ export interface PreviewActionResult extends PreviewSnapshot {
   completion: "done" | "uncertain";
   tag?: string;
   text?: string;
+  message?: string;
+}
+
+/** Page-provided WebMCP metadata and results are always untrusted. */
+export interface PreviewWebMcpTools {
+  available: boolean;
+  untrusted: true;
+  skipped: number;
+  tools: {
+    ref: string;
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+    annotations: { readOnlyHint: boolean; consequentialHint: boolean; untrustedContentHint: true };
+  }[];
+}
+
+export interface PreviewWebMcpResult {
+  ok: boolean;
+  completion: "done" | "uncertain";
+  invocationId: string;
+  untrusted: true;
+  result?: unknown;
   message?: string;
 }
 
@@ -3113,6 +3176,8 @@ export type PreviewInspectResult =
   | (PreviewSnapshot & {
       cancelled: false;
       capturedAt: number;
+      /** Identity supplied by the annotation session, never a page selector. */
+      annotationId?: string;
       element: PreviewInspectElement;
       /** PNG data URL of the element crop, at most 800px per edge. */
       crop: string | null;
@@ -3694,6 +3759,7 @@ export type TeleportPayload = { version: number } & Record<string, unknown>;
 
 /** A saved Remote Connection a thread can teleport to (#1702). */
 export interface TeleportTarget {
+  cloud?: CloudRouteRef;
   computerId?: string;
   allowLegacy?: boolean;
   host: string;
@@ -3703,7 +3769,52 @@ export interface TeleportTarget {
   label: string;
 }
 
+export interface CloudRouteRef {
+  accountId: string;
+  computerId: string;
+  scopes?: WebDeviceScope[];
+}
+export interface CloudAccountStatus {
+  configured: boolean;
+  signedIn: boolean;
+  brokerOrigin?: string | null;
+  accountId?: string;
+  storage?: "encrypted" | "plaintext" | "session";
+  error?: string;
+}
+export interface CloudHostStatus {
+  cleanupPending?: boolean;
+  configured: boolean;
+  supported: boolean;
+  enabled: boolean;
+  computerId: string;
+  accountId?: string;
+  origin?: string;
+  state: "unlinked" | "offline" | "stopped" | "starting" | "running" | "retrying" | "failed";
+  revocationPending: boolean;
+  error?: string;
+}
+export interface CloudStatus {
+  account: CloudAccountStatus;
+  host: CloudHostStatus | null;
+  error?: string;
+}
+export interface CloudComputer {
+  cleanupPending?: boolean;
+  hostRevocationPending?: boolean;
+  computerId: string;
+  label: string;
+  status: "pending" | "connecting" | "online" | "offline" | "setup-error" | "revoked";
+  lastSeen: number | null;
+  descriptor?: RemoteComputerDescriptor | null;
+}
+export interface CloudUnlinkResult {
+  revocationPending?: boolean;
+  hostRevocationPending?: boolean;
+  cleanupPending?: boolean;
+}
 export interface RemoteConnectionResult {
+  cloud?: CloudRouteRef;
   computerId?: string;
   descriptor?: RemoteComputerDescriptor;
   /** Explicit compatibility connection to an older host without identity. */
@@ -4194,7 +4305,7 @@ export interface AppSettings {
    * null disables the inactivity path entirely — threads then settle only
    * via PR state or an explicit settle. Positive integer when set. The
    * renderer's default when this is absent/undefined stays
-   * AUTO_SETTLE_AFTER_DAYS (3): the setting overrides the constant, it
+   * AUTO_SETTLE_AFTER_DAYS (7): the setting overrides the constant, it
    * does not replace it.
    */
   autoSettleAfterDays: number | null;
@@ -4361,6 +4472,12 @@ export interface AppSettings {
    * Default on; only an explicit false opts out.
    */
   confirmQuitWithActiveWork: boolean;
+  /**
+   * Ask before a send resumes a Claude session idle past the prompt-cache
+   * TTL with a large context (re-read uncached). Default on; only an
+   * explicit false ("Don't ask again") opts out.
+   */
+  confirmColdClaudeResume: boolean;
   /**
    * Trackpad pinch magnifies the window like a browser, via
    * webContents.setVisualZoomLevelLimits (issue #1807). Default on; an
@@ -5239,6 +5356,34 @@ export interface McpInstallResult {
   installed: Array<McpServerDefinition | string>;
 }
 
+/** Credential values are supplied only during desktop approval, never here. */
+export interface McpProposal {
+  id: string;
+  reviewToken: string;
+  action: "add" | "remove";
+  status: "pending" | "approved" | "dismissed" | "stale";
+  at: number;
+  config: {
+    name: string;
+    transport?: "stdio" | "http" | "sse";
+    command?: string;
+    args?: string[];
+    cwd?: string;
+    url?: string;
+    envNames?: string[];
+    headerNames?: string[];
+  };
+}
+
+export interface McpProposalResolution {
+  threadId: string;
+  proposalId: string;
+  resolution: "approved" | "dismissed";
+  trustLocal?: boolean;
+  reviewToken?: string;
+  secrets?: Record<string, string>;
+}
+
 /** A CLI custom agent a thread can run as (#172). */
 export interface CliAgentInfo {
   name: string;
@@ -5856,6 +6001,7 @@ export type ThreadForkOpts = {
 export interface CoderApi {
   app: {
     status(): Promise<AppStatus>;
+    claimStarPrompt(): Promise<boolean>;
     /** Check the release channel. Read-only: never installs anything. */
     checkUpdate(): Promise<UpdateStatus>;
     /** User-initiated install: download, verify the digest, stage the swap. */
@@ -5881,6 +6027,7 @@ export interface CoderApi {
      * over SSH, or directly at `url` with a device token (#1824).
      */
     openRemoteConnection(input: {
+      cloud?: CloudRouteRef;
       computerId?: string;
       /** Unbound older hosts only. Never bypasses a saved identity mismatch. */
       allowLegacy?: boolean;
@@ -5920,10 +6067,18 @@ export interface CoderApi {
     linkPeer(input: { link: string; label?: string; token?: string; allowLegacy?: boolean }): Promise<PeerLink[]>;
     unlinkPeer(input: { key: string }): Promise<PeerLink[]>;
     setSidebarHosts(
-      hosts: Array<{ host: string; remotePort: number; url?: string; label?: string; computerId?: string; allowLegacy?: boolean }>,
+      hosts: Array<{ host: string; remotePort: number; url?: string; label?: string; computerId?: string; allowLegacy?: boolean; cloud?: CloudRouteRef }>,
     ): Promise<SidebarHostStatus[]>;
     /** Answer an "ssh:prompt" push; null cancels. Desktop only (#1818). */
     answerSshPrompt(input: { id: string; answer: string | null }): Promise<void>;
+    cloudStatus(): Promise<CloudStatus>;
+    cloudLogin(): Promise<CloudAccountStatus>;
+    /** Sign out here; linked hosts and their running work remain. */
+    cloudLogout(): Promise<{ revocationPending: boolean }>;
+    cloudComputers(): Promise<CloudComputer[]>;
+    cloudLink(): Promise<CloudHostStatus>;
+    cloudUnlink(input: { computerId: string }): Promise<CloudUnlinkResult>;
+    cloudConnect(input: { computerId: string; label?: string; scopes?: WebDeviceScope[] }): Promise<RemoteConnectionResult>;
   };
   /**
    * Proxied to the local shared-memory server by the main process (the
@@ -6018,6 +6173,8 @@ export interface CoderApi {
     pickImport(): Promise<McpImportPreview | null>;
     previewImport(input: McpPreviewImportInput): Promise<McpImportPreview>;
     installImport(input: McpInstallRequest): Promise<McpInstallResult>;
+    /** Only the owning desktop transport may approve/dismiss proposals. */
+    resolveProposal(input: McpProposalResolution): Promise<McpProposal>;
     discardImport(input: { previewId: string }): Promise<void>;
     /**
      * MCP OAuth sign-in for a remote server (#1720): opens the browser and
@@ -7057,7 +7214,7 @@ export interface CoderApi {
   };
   usage: {
     /** Per-day usage ledger, by provider/model and by thread (90 days). */
-    byDay(): Promise<UsageReport>;
+    byDay(input?: UsageReportInput): Promise<UsageReport>;
     /**
      * Provider-reported account quotas (5-hour / weekly when the vendor
      * exposes them). Separate from byDay; never inferred from local spend.
@@ -7571,7 +7728,7 @@ export interface CoderApi {
      * Origin owner/repo + https web URL for the thread root. Never rejects:
      * `{ ok: false }` when there is no repo, no origin, or a remote project.
      */
-    repoInfo(input: { threadId: string }): Promise<GitRepoInfo>;
+    repoInfo(input: { threadId: string } | { projectId: string }): Promise<GitRepoInfo>;
     /**
      * `git pull --ff-only` in the thread root. Never rejects: dirty tree, no
      * upstream, diverged, and not-a-repo come back as `{ ok: false, reason }`.
@@ -7739,7 +7896,11 @@ export interface CoderApi {
       query?: string;
       /** Cap (default 20, max 80). Palette file search asks for more. */
       limit?: number;
-    }): Promise<{ files: string[] }>;
+    }): Promise<{
+      files: string[];
+      /** The repo exceeded the 20,000-path index cap; some files are unlisted. */
+      truncated?: true;
+    }>;
     /**
      * Fixed-string content search (`git grep`) in the thread worktree or
      * project checkout. Empty query → no hits. Unknown thread rejects.
@@ -7778,7 +7939,7 @@ export interface CoderApi {
       showIgnored?: boolean;
       all?: boolean;
     }): Promise<{ entries: FileTreeEntry[]; truncated: boolean }>;
-    /** Read-only preview of one file in the thread checkout (1 MB cap). */
+    /** Read-only preview of one file in the thread checkout (1 MB cap, 32 MB for PDFs). */
     read(input: { threadId: string; path: string }): Promise<FilePreview>;
   };
   /**
@@ -8006,6 +8167,10 @@ export interface CoderApi {
       input: { threadId: string },
     ): Promise<PreviewSnapshot & { viewportPreset: PreviewViewportPreset }>;
     screenshot(input: { threadId: string }): Promise<PreviewScreenshot>;
+    /** Un-resized PNG behind the latest screenshot, for user save only (#1940). */
+    originalScreenshot(input: {
+      threadId: string;
+    }): Promise<{ dataUrl: string; image?: { width: number; height: number } }>;
     /** Pass a CSS selector, or a ref from the latest snapshot (#1191). */
     click(input: { threadId: string; selector?: string; ref?: string }): Promise<PreviewActionResult>;
     type(input: {
@@ -8018,6 +8183,14 @@ export interface CoderApi {
     snapshot(input: { threadId: string }): Promise<PreviewPageSnapshot>;
     /** Bounded console and request-outcome rings since the pane bound. */
     diagnostics(input: { threadId: string }): Promise<PreviewDiagnostics>;
+    webmcpTools(input: { threadId: string }): Promise<PreviewWebMcpTools>;
+    webmcpInvoke(input: {
+      threadId: string;
+      ref: string;
+      arguments?: Record<string, unknown>;
+      invocationId?: string;
+    }): Promise<PreviewWebMcpResult>;
+    webmcpCancel(input: { threadId: string; invocationId: string }): Promise<{ ok: boolean }>;
     viewport(input: {
       threadId: string;
       preset: PreviewViewportPreset;
@@ -8026,8 +8199,13 @@ export interface CoderApi {
      * Pick one element on the visible page (#1193). Settles when the user
      * selects or cancels (Escape, cancelInspect, navigation, pane closed).
      */
-    inspect(input: { threadId: string }): Promise<PreviewInspectResult>;
-    cancelInspect(input: { threadId: string }): Promise<{ ok: boolean }>;
+    inspect(input: { threadId: string; sessionId?: string; annotationId?: string }): Promise<PreviewInspectResult>;
+    cancelInspect(input: { threadId: string; sessionId?: string }): Promise<{ ok: boolean }>;
+    annotations(input: {
+      threadId: string;
+      sessionId: string;
+      markers: { id: string; number: number }[];
+    }): Promise<{ ok: boolean }>;
     /** Mute/unmute the bound guest's audio from the sidebar indicator (#1807). */
     setAudioMuted(input: { threadId: string; muted: boolean }): Promise<{ ok: boolean; muted: boolean }>;
   };
