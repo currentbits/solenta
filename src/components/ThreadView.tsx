@@ -1,3 +1,6 @@
+import { RemoteThreadStatus, type ThreadComputer } from "./RemoteThreadStatus";
+import { ConversationAnnouncer } from "./ConversationAnnouncer";
+import { conversationMarkdown } from "../conversationMarkdown";
 import type { FarLink, FarLinks } from "../app/useThreadRoster";
 import type { MachineOption } from "./WorkspaceStrip";
 import {
@@ -25,6 +28,7 @@ import { resolveDefaultWorktree } from "../projectDefaults";
 import { deriveBackgroundJobs } from "../backgroundJobs";
 import { WorkspaceStrip } from "./WorkspaceStrip";
 import { ProjectIcon } from "./ProjectIcon";
+import { McpProposalCard } from "./McpProposalCard";
 import {
   hasPaneType,
   hydratePaneLayout,
@@ -311,8 +315,7 @@ function swapQueuedItem<T>(items: T[], index: number, delta: number): T[] {
 
 /**
  * A thread on another computer (#1831). Opens it here, live, when that
- * computer is connected; otherwise says how to connect, like T3's
- * "Runs on X. Connect to it to open the thread there."
+ * computer is connected; otherwise explains how to connect.
  */
 function FarLinkButton({ link, label, onOpen, attr }: { link: FarLink; label: string; onOpen?: (id: string) => void; attr: string }) {
   const where = link.host ?? "that computer";
@@ -339,6 +342,9 @@ interface ThreadViewProps {
   revealMessageId?: string | null;
   /** threads.get failure for the selected thread; shown with a retry. */
   detailError?: string | null;
+  computer?: ThreadComputer | null;
+  onReconnectComputer?: () => Promise<void>;
+  onComputerConnections?: () => void;
   /** Re-fetch the selected thread's detail after a load failure. */
   onRetryDetail?: () => void;
   /**
@@ -358,6 +364,10 @@ interface ThreadViewProps {
   providers: ProviderInfo[];
   /** Saved agent profiles from settings; passed through to Composer. */
   agentProfiles?: AgentProfile[];
+  /** Settings confirmColdClaudeResume: ask before a cold Claude resume send. */
+  confirmColdResume?: boolean;
+  /** Persist "Don't ask again" for the cold Claude resume confirm. */
+  onDontAskColdResume?: () => void;
   workflows: WorkflowTemplateInfo[];
   hasProjects: boolean;
   onAddProject: () => void;
@@ -728,6 +738,7 @@ interface ThreadViewProps {
     projectPath: string;
     number: number;
   }) => Promise<DiscussionDetailForMentionResult>;
+  onResolveMcpProposal?: CoderApi["mcp"]["resolveProposal"];
   /** Desktop-only iOS Simulator pane (#248). */
   simulator?: CoderApi["simulator"] | null;
   simulatorStatus?: SimulatorStatus | null;
@@ -803,6 +814,8 @@ interface ThreadViewProps {
   /** Draft strip machine picker (#1835): where this draft can run. */
   draftMachines?: MachineOption[];
   onMoveDraftToMachine?: (threadId: string, projectId: string) => Promise<void>;
+  onSetupDraftMachine?: (threadId: string, machine: MachineOption) => Promise<void>;
+  onConnectComputer?: () => void;
   /** Unmerged worktree files plus capped conflict-marker snippets. */
   conflictContext?: (threadId: string) => Promise<ConflictContext>;
   /** Open the thread worktree in the configured editor. */
@@ -891,7 +904,7 @@ interface ThreadViewProps {
   /** Load a sibling transcript without marking it visited. */
   onPeekThread?: (id: string) => Promise<ThreadDetail>;
   /** Fired when the composer model picker opens (provider list refresh). */
-  onModelPickerOpen?: () => void;
+  onModelPickerOpen?: (providerId?: string) => void;
   /** Sign in a signed-out provider from the picker (#1501). */
   onProviderSignIn?: (providerId: string) => Promise<void>;
   loadProviderLimits?: ProviderLimitsLoader;
@@ -928,12 +941,17 @@ export const ThreadView = memo(function ThreadView({
   detail,
   revealMessageId = null,
   detailError = null,
+  computer = null,
+  onReconnectComputer,
+  onComputerConnections,
   onRetryDetail,
   onLoadOlderMessages,
   onEnsureFullHistory,
   project,
   providers,
   agentProfiles = [],
+  confirmColdResume = true,
+  onDontAskColdResume,
   workflows,
   hasProjects,
   onAddProject,
@@ -1077,6 +1095,8 @@ export const ThreadView = memo(function ThreadView({
   onSetPendingWorktree,
   draftMachines,
   onMoveDraftToMachine,
+  onSetupDraftMachine,
+  onConnectComputer,
   previousWorktree,
   heroProjects,
   onMoveDraftToProject,
@@ -1101,6 +1121,7 @@ export const ThreadView = memo(function ThreadView({
   onStartSuggestion,
   onFileSuggestion,
   onDismissSuggestion,
+  onResolveMcpProposal,
   onOpenAutomations,
   onIntegrateWorker,
   handoffSource = null,
@@ -1266,6 +1287,9 @@ export const ThreadView = memo(function ThreadView({
     | "id"
     | "link"
     | "path"
+    | "conversation"
+    | "branch"
+    | "copy-failed"
     | "reply"
     | "report"
     | "report-failed"
@@ -2428,10 +2452,11 @@ export const ThreadView = memo(function ThreadView({
       const cropAttached = pick.crop
         ? await attachBrowserScreenshot(pick.crop, originThreadId)
         : false;
-      const id =
+      const id = pick.annotationId ?? (
         typeof crypto !== "undefined" && crypto.randomUUID
           ? crypto.randomUUID()
-          : `element-${Date.now()}`;
+          : `element-${Date.now()}`
+      );
       setContextChips(originThreadId, (prev) => [
         ...prev,
         elementChip(id, originThreadId, pick, cropAttached, comment),
@@ -3017,10 +3042,12 @@ export const ThreadView = memo(function ThreadView({
   }
 
   if (!detail) {
-    if (detailError) {
+    if (detailError || (computer && computer.status !== "online")) {
       return (
         <main className={styles.main}>
           {returnToHeader(returnToView, onReturnToView)}
+          {computer && <RemoteThreadStatus key={computer.key} computer={computer} stale
+            onReconnect={onReconnectComputer} onConnections={onComputerConnections} />}
           <div className={styles.empty}>
             <div className={styles.emptyGlyph} aria-hidden="true">
               <svg
@@ -3038,9 +3065,9 @@ export const ThreadView = memo(function ThreadView({
                 <path d="M6.9 2.3 1.6 11.6A1.5 1.5 0 0 0 2.9 13.9h10.2a1.5 1.5 0 0 0 1.3-2.3L9.1 2.3a1.5 1.5 0 0 0-2.2 0Z" />
               </svg>
             </div>
-            <p className={styles.emptyTitle}>Couldn’t load this thread</p>
+            <p className={styles.emptyTitle}>{computer && computer.status !== "online" ? `Waiting for ${computer.label}` : "Couldn’t load this thread"}</p>
             <p className={styles.emptyHint}>{detailError}</p>
-            {onRetryDetail && (
+            {onRetryDetail && !computer && (
               <button
                 type="button"
                 className={`${styles.btn} ${styles.btnPrimary}`}
@@ -3302,9 +3329,15 @@ export const ThreadView = memo(function ThreadView({
   // for threads with no worktree of their own.
   const copyPath = thread.worktreePath || project?.path || null;
 
-  const handleCopy = async (what: "id" | "link" | "path") => {
+  const handleCopy = async (what: "id" | "link" | "path" | "conversation" | "branch") => {
     let text = `solenta://thread/${thread.id}`;
-    if (what === "id") text = thread.id;
+    if (what === "conversation") {
+      if (detail.hasOlderMessages) { onEnsureFullHistory?.(thread.id); return; }
+      text = conversationMarkdown(detail);
+    } else if (what === "branch") {
+      if (!thread.branch) return;
+      text = thread.branch;
+    } else if (what === "id") text = thread.id;
     else if (what === "path") {
       if (!copyPath) return;
       text = copyPath;
@@ -3312,9 +3345,10 @@ export const ThreadView = memo(function ThreadView({
     try {
       await navigator.clipboard.writeText(text);
     } catch {
+      if (currentThreadIdRef.current === thread.id) flashCopied("copy-failed");
       return;
     }
-    flashCopied(what);
+    if (currentThreadIdRef.current === thread.id) flashCopied(what);
   };
 
   const handleExportReport = async () => {
@@ -3611,6 +3645,7 @@ export const ThreadView = memo(function ThreadView({
       data-thread-drop=""
       data-chat-width={chatWidth}
     >
+      <ConversationAnnouncer detail={detail} scopeId={`${thread.host?.key ?? "local"}:${thread.id}`} />
       {fileDrag && onDropAttachmentFiles ? (
         <div className={styles.dropOverlay} data-drop-overlay="" aria-hidden>
           {DROP_OVERLAY_MESSAGE}
@@ -3813,6 +3848,16 @@ export const ThreadView = memo(function ThreadView({
                       >
                         {copied === "link" ? "Copied" : "Copy link"}
                       </button>
+                      <button type="button" className={styles.menuItem} role="menuitem" data-copy-conversation=""
+                        disabled={Boolean(detail.hasOlderMessages && !onEnsureFullHistory)}
+                        onClick={() => void handleCopy("conversation")}>
+                        {copied === "conversation" ? "Copied" : detail.hasOlderMessages ? "Load full conversation to copy" : "Copy conversation"}
+                      </button>
+                      {thread.branch && <button type="button" className={styles.menuItem} role="menuitem" data-copy-branch=""
+                        onClick={() => void handleCopy("branch")}>
+                        {copied === "branch" ? "Copied" : "Copy branch name"}
+                      </button>}
+                      {copied === "copy-failed" && <span role="status" className={styles.menuItem}>Could not copy. Try again.</span>}
                       {copyPath && (
                         <button
                           type="button"
@@ -4506,6 +4551,8 @@ export const ThreadView = memo(function ThreadView({
           ) : null}
         </div>
       </header>
+      {computer && <RemoteThreadStatus key={computer.key} computer={computer} stale={Boolean(detailError)}
+        onReconnect={onReconnectComputer} onConnections={onComputerConnections} />}
       {worktree.banner}
 
       {(displayPins.length > 0 || pinError) && (
@@ -5375,6 +5422,10 @@ export const ThreadView = memo(function ThreadView({
           onDismiss={onDismissSuggestion}
         />
 
+        {thread.mcpProposals?.map((proposal) => (
+          <McpProposalCard key={`${thread.id}:${proposal.id}`} threadId={thread.id} proposal={proposal} onResolve={onResolveMcpProposal} />
+        ))}
+
         {thread.spec && !thread.ask ? (
           <SpecCard
             thread={thread}
@@ -5937,6 +5988,10 @@ export const ThreadView = memo(function ThreadView({
         contextWindow={composerContextWindow}
         contextUsed={detail.usage?.contextTokens ?? null}
         onCompactFirst={nativeCompact ? handleCompact : undefined}
+        coldResumeTokens={
+          confirmColdResume && nativeCompact && !isArchived ? coldCompact : null
+        }
+        onDontAskColdResume={onDontAskColdResume}
         statusTab={composerStatus}
         workspaceStrip={
           !project ||
@@ -5975,6 +6030,8 @@ export const ThreadView = memo(function ThreadView({
               }
               previous={previousWorktree}
               machines={draftMachines}
+              onConnectComputer={onConnectComputer}
+              onSetupMachine={(machine) => onSetupDraftMachine?.(thread.id, machine)}
               onSetMachine={
                 onMoveDraftToMachine ? (projectId) => onMoveDraftToMachine(thread.id, projectId) : undefined
               }
@@ -5982,6 +6039,8 @@ export const ThreadView = memo(function ThreadView({
           ) : undefined
         }
         disabled={isArchived}
+        sendBlockedReason={computer && (computer.status !== "online" || detailError)
+          ? `Reconnect ${computer.label} and refresh this thread before sending.` : null}
         busy={isWorking}
         placeholder={
           isArchived

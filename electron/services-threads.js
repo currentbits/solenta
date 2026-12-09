@@ -1486,7 +1486,7 @@ function genericProviderInfo(inst) {
  * CLAUDE_CONFIG_DIR, so the probe reads that instance's own home.
  * @param {import('./store').Store} store
  * @param {string} [userDataPath]
- * @returns {Array<{ ref: string, provider: string, env: Record<string, string> }>}
+ * @returns {Array<{ ref: string, name?: string, provider: string, env: Record<string, string> }>}
  */
 function instanceAuthProbes(store, userDataPath) {
   // Custom CLIs (#458) and OpenAI-compatible endpoints (#1714) have no
@@ -1496,6 +1496,7 @@ function instanceAuthProbes(store, userDataPath) {
   );
   return instances.map((inst) => ({
     ref: isBaseOverlay(inst) ? inst.provider : providerRef(inst.provider, inst.id),
+    name: inst.name,
     provider: inst.provider,
     env: instanceEnv(inst, undefined, userDataPath),
   }));
@@ -1932,6 +1933,7 @@ function decorateThread(store, thread, profiles = agentProfilesOf(store)) {
     : null;
   return {
     ...thread,
+    ...(thread.mcpProposals ? { mcpProposals: thread.mcpProposals.map(require("./mcpProposals.js").publicProposal) } : {}),
     sandbox: resolveSandbox({
       provider: thread.provider,
       permissionMode: thread.permissionMode,
@@ -1969,6 +1971,7 @@ function listRow(row) {
   const {
     hypotheses,
     suggestions,
+    mcpProposals,
     lastActivity,
     recap,
     nextPromptSuggestion,

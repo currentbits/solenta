@@ -107,6 +107,7 @@ PAYLOAD="$(mktemp -d "${TMPDIR:-/tmp}/solenta-cross-payload.XXXXXX")/app"
 mkdir -p "$PAYLOAD"
 
 RELEASE_TAG_JSON="null"
+CONNECT_ORIGIN_JSON="$(node -p "JSON.stringify(require('./package.json').connectOrigin || null)")"
 if [[ -n "$RELEASE_TAG" ]]; then
   RELEASE_TAG_JSON="\"${RELEASE_TAG}\""
 fi
@@ -117,6 +118,7 @@ cat > "$PAYLOAD/package.json" <<EOF
   "productName": "Solenta",
   "version": "${VERSION}",
   "main": "electron/main.js",
+  "connectOrigin": ${CONNECT_ORIGIN_JSON},
   "buildSha": "${BUILD_SHA}",
   "buildTime": "${BUILD_TIME}",
   "channel": "${CHANNEL}",
@@ -124,15 +126,15 @@ cat > "$PAYLOAD/package.json" <<EOF
 }
 EOF
 
-# Same as package-app.sh: every electron/ .js, subdirectories included, no tests.
+# Same as package-app.sh: every electron/ JS source, subdirectories included, no tests.
 mkdir -p "$PAYLOAD/electron"
-rsync -a --prune-empty-dirs --exclude='/test/' --include='*/' --include='*.js' --exclude='*' \
+rsync -a --prune-empty-dirs --exclude='/test/' --include='*/' --include='*.js' --include='*.mjs' --exclude='*' \
   electron/ "$PAYLOAD/electron/"
 cp electron/speech-models.json "$PAYLOAD/electron/speech-models.json"
 
 # Same explicit root deps as package-app.sh (ws + cross-spawn + yauzl trees,
 # node-pty wrapper). The per-target node-pty binary package is added below.
-ROOT_NM_PKGS=(ws cross-spawn path-key shebang-command shebang-regex which isexe yauzl pend qrcode-generator @lydell/node-pty pdfjs-dist)
+ROOT_NM_PKGS=(ws jose cross-spawn path-key shebang-command shebang-regex which isexe yauzl pend qrcode-generator @lydell/node-pty pdfjs-dist)
 mkdir -p "$PAYLOAD/node_modules"
 for pkg in "${ROOT_NM_PKGS[@]}"; do
   if [[ ! -d "node_modules/$pkg" ]]; then
@@ -164,7 +166,9 @@ cp core/package.json "$PAYLOAD/core/package.json"
 # ../native/ios-simulator-helper/protocol.json at module load on every
 # platform (main.js requires the chain unconditionally).
 mkdir -p "$PAYLOAD/native"
-cp -R native/ios-simulator-helper "$PAYLOAD/native/ios-simulator-helper"
+# Local Swift builds contain host binaries and absolute build paths.
+tar -C native --exclude=.build --exclude=.swiftpm -cf - ios-simulator-helper \
+  | tar -C "$PAYLOAD/native" -xf -
 
 # App icon. Windows/Linux have no Info.plist, so electron/main.js sets the
 # window icon from these files at runtime; without them the Windows taskbar
