@@ -27,6 +27,7 @@ import { useWorktreeChrome } from "./WorktreeControl";
 import { resolveDefaultWorktree } from "../projectDefaults";
 import { deriveBackgroundJobs } from "../backgroundJobs";
 import { WorkspaceStrip } from "./WorkspaceStrip";
+import { WorkerApprovals, type WorkerApprovalsProps } from "./WorkerApprovals";
 import { ProjectIcon } from "./ProjectIcon";
 import { McpProposalCard } from "./McpProposalCard";
 import {
@@ -464,6 +465,7 @@ interface ThreadViewProps {
     feedback?: string,
     alwaysRule?: string,
   ) => void | Promise<void>;
+  workerApprovals?: Omit<WorkerApprovalsProps, "parent">;
   /**
    * Sending a normal message while a plain permission card is open (#1762):
    * decline it and hand the typed text to the agent as the new direction.
@@ -982,6 +984,7 @@ export const ThreadView = memo(function ThreadView({
   onRestoreDraftConsumed,
   onSetPermissionMode,
   onRespondPermission,
+  workerApprovals,
   onRedirectPermission,
   onImplementPlan,
   onSavePlan,
@@ -4845,7 +4848,7 @@ export const ThreadView = memo(function ThreadView({
             <div
               className={styles.chatSlot}
               data-pane-chat=""
-              data-draft-hero={emptyMessages && !hasTimeline ? "" : undefined}
+              data-draft-hero={emptyMessages && !hasTimeline && !activeCard ? "" : undefined}
             >
       {showWorkerNav && (
         <div className={styles.handoffBanner} data-worker-nav="">
@@ -5036,7 +5039,7 @@ export const ThreadView = memo(function ThreadView({
           if (openClickedImage(e.target)) e.preventDefault();
         }}
       >
-        {emptyMessages && !hasTimeline && (
+        {emptyMessages && !hasTimeline && !activeCard && (
           <div className={styles.heroDraft} data-draft-hero-title="">
             {project?.scratch ? (
               <>
@@ -5568,6 +5571,8 @@ export const ThreadView = memo(function ThreadView({
             onRespond={onRespondPermission}
           />
         ) : null}
+
+        {workerApprovals && <WorkerApprovals key={`${thread.host?.key ?? ""}:${thread.projectId}:${thread.id}`} parent={thread} {...workerApprovals} />}
 
         {queuedPrompt != null && (
           <div
