@@ -165,6 +165,7 @@ import { useCoderWorkspace } from "./coder/useCoderWorkspace";
 import { useCoderThreadActions } from "./coder/useCoderThreadActions";
 import { useCoderRuns } from "./coder/useCoderRuns";
 import { useCoderThreadRemoval } from "./coder/useCoderThreadRemoval";
+const NO_PROVIDERS: ProviderInfo[] = [];
 
 const STATUS_POLL_MS = 60_000;
 /** Debounce on the localStorage boot-snapshot writes (#364). */
@@ -209,6 +210,8 @@ export interface UseCoderResult {
   threads: ThreadInfo[];
   /** Provider registry loaded once at startup. */
   providers: ProviderInfo[];
+  /** Selected thread's computer/configuration; empty while its first catalog loads. */
+  threadProviders: ProviderInfo[];
   computer: ReturnType<typeof useComputerContext>;
   localProviders: ProviderInfo[];
   /** Workflow templates loaded at startup; refreshed after save/remove. */
@@ -965,7 +968,8 @@ export interface UseCoderResult {
    * Recheck); the previous list is still kept.
    */
   refreshLocalProviders: () => Promise<void>;
-  refreshProviders: (options?: { throwOnError?: boolean }) => Promise<void>;
+  /** `threadId` refreshes that thread's own catalog instead of the computer list. */
+  refreshProviders: (options?: { throwOnError?: boolean; threadId?: string | null }) => Promise<void>;
   /**
    * Ask the provider's API for new models (providers.fetchModels) and merge
    * them into `providers`. Throttled per provider; failures are silent.
@@ -1101,6 +1105,8 @@ export function useCoder(): UseCoderResult {
   );
   const [trashedThreads, setTrashedThreads] = useState<TrashedThreadInfo[]>([]);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [threadProviderCatalog, setThreadProviderCatalog] = useState<{ scope: string; rows: ProviderInfo[] } | null>(null);
+  const providerRefreshGen = useRef({ local: 0, thread: 0 });
   const [workflows, setWorkflows] = useState<WorkflowTemplateInfo[]>([]);
   const [workflowListError, setWorkflowListError] = useState<string | null>(
     null,
@@ -1112,6 +1118,13 @@ export function useCoder(): UseCoderResult {
     () => detachedId ?? bootSnapshot?.selectedThreadId ?? null,
   );
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const providerThread = threads.find((t) => t.id === selectedThreadId);
+  const providerScope = JSON.stringify([providerThread?.id, providerThread?.worktreePath, providerThread?.host?.key, providerThread?.projectId, providerThread?.provider, providerThread?.providerInstance]);
+  const providerScopeRef = useRef(providerScope);
+  providerScopeRef.current = providerScope;
+  const threadProviders = providerThread
+    ? threadProviderCatalog?.scope === providerScope ? threadProviderCatalog.rows : NO_PROVIDERS
+    : providers;
   /** Last threads.get failure for the selected thread; retry bumps the nonce. */
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailRetryNonce, setDetailRetryNonce] = useState(0);
@@ -2141,10 +2154,19 @@ export function useCoder(): UseCoderResult {
   }, [api]);
 
   const refreshProviders = useCallback(
-    async (options?: { throwOnError?: boolean }) => {
+    async (options?: { throwOnError?: boolean; threadId?: string | null }) => {
+      const target = options?.threadId ? threadsRef.current.find((t) => t.id === options.threadId) : null;
+      const destination = target ? "thread" : "local";
+      const request = ++providerRefreshGen.current[destination];
+      const scope = JSON.stringify([target?.id, target?.worktreePath, target?.host?.key, target?.projectId, target?.provider, target?.providerInstance]);
+      const beforeSettings = settingsRef.current;
       try {
-        if (computer.key) { computer.refresh(); return; }
-        setProviders(await api.providers.list());
+        if (!target && computer.key) { computer.refresh(); return; }
+        const rows = await api.providers.list(target ? { threadId: target.id } : undefined);
+        if (request !== providerRefreshGen.current[destination] || settingsRef.current !== beforeSettings) return;
+        if (target) {
+          if (providerScopeRef.current === scope) setThreadProviderCatalog({ scope, rows });
+        } else setProviders(rows);
       } catch (err) {
         // Best-effort staleness fix; keep the boot list on failure.
         if (options?.throwOnError) throw err;
@@ -2176,6 +2198,15 @@ export function useCoder(): UseCoderResult {
     () => (computer.key ? computer.providers : withLiveModels(computer.providers, liveModels)),
     [computer.key, computer.providers, liveModels],
   );
+  // A thread's own catalog takes the same live models as its computer list.
+  const threadProvidersWithLive = useMemo(
+    () => (!providerThread ? providersWithLive : computer.key ? threadProviders : withLiveModels(threadProviders, liveModels)),
+    [providerThread, providersWithLive, computer.key, threadProviders, liveModels],
+  );
+
+  useEffect(() => {
+    if (providerThread) void refreshProviders({ threadId: providerThread.id });
+  }, [providerScope, settings, refreshProviders]);
 
   const listCheckpoints = useCallback(
     async (threadId: string) => {
@@ -2531,6 +2562,7 @@ export function useCoder(): UseCoderResult {
     projects,
     threads,
     providers: providersWithLive,
+    threadProviders: threadProvidersWithLive,
     localProviders: providers,
     computer,
     workflows: workflowComputer.workflows,

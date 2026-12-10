@@ -231,6 +231,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
     projects,
     threads,
     providers,
+    threadProviders,
     computer,
     localProviders,
     workflows,
@@ -1500,10 +1501,10 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
 
   const handleModelPickerOpen = useCallback(
     (providerId?: string) => {
-      void refreshProviders();
+      void refreshProviders({ threadId: selectedThreadId });
       if (providerId) void refreshProviderModels(providerId);
     },
-    [refreshProviders, refreshProviderModels],
+    [refreshProviders, refreshProviderModels, selectedThreadId],
   );
 
 
@@ -2794,7 +2795,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         onEnsureFullHistory={ensureFullHistory}
         revealMessageId={revealMessageId}
         project={project}
-        providers={providers}
+        providers={threadProviders}
         agentProfiles={agentSettings?.agentProfiles ?? EMPTY_AGENT_PROFILES}
         confirmColdResume={settings?.confirmColdClaudeResume !== false}
         onDontAskColdResume={handleDontAskColdResume}
@@ -3077,7 +3078,7 @@ export default function App({ rendererSha: rendererShaOverride }: AppProps = {})
         thread={visibleDetail?.thread ?? null}
         onRetryAgent={retryWorkflowAgent}
         usage={visibleDetail?.usage ?? null}
-        providers={providers}
+        providers={threadProviders}
         project={project}
         rosterKey={panelRosterKey}
         runQueueIds={runQueueIds}
