@@ -27,6 +27,7 @@ import { useWorktreeChrome } from "./WorktreeControl";
 import { resolveDefaultWorktree } from "../projectDefaults";
 import { deriveBackgroundJobs } from "../backgroundJobs";
 import { WorkspaceStrip } from "./WorkspaceStrip";
+import { WorkerApprovals, type WorkerApprovalsProps } from "./WorkerApprovals";
 import { ProjectIcon } from "./ProjectIcon";
 import { McpProposalCard } from "./McpProposalCard";
 import {
@@ -103,6 +104,10 @@ import {
   threadContextWindow,
 } from "../contextRing";
 import { buildTimeline, type TimelineEntry } from "../timeline";
+import {
+  transcriptConfigurations,
+  runConfigurationLabel,
+} from "../runConfiguration";
 import {
   applyPrStep,
   initialPrSteps,
@@ -464,6 +469,7 @@ interface ThreadViewProps {
     feedback?: string,
     alwaysRule?: string,
   ) => void | Promise<void>;
+  workerApprovals?: Omit<WorkerApprovalsProps, "parent">;
   /**
    * Sending a normal message while a plain permission card is open (#1762):
    * decline it and hand the typed text to the agent as the new direction.
@@ -978,6 +984,7 @@ export const ThreadView = memo(function ThreadView({
   onRestoreDraftConsumed,
   onSetPermissionMode,
   onRespondPermission,
+  workerApprovals,
   onRedirectPermission,
   onImplementPlan,
   onSavePlan,
@@ -1448,6 +1455,11 @@ export const ThreadView = memo(function ThreadView({
       0,
     );
   }, [detail]);
+
+  const configurations = useMemo(
+    () => transcriptConfigurations(detail?.messages ?? []),
+    [detail?.messages],
+  );
 
   const timeline = useMemo(() => {
     if (!detail) return [];
@@ -4822,7 +4834,7 @@ export const ThreadView = memo(function ThreadView({
             <div
               className={styles.chatSlot}
               data-pane-chat=""
-              data-draft-hero={emptyMessages && !hasTimeline ? "" : undefined}
+              data-draft-hero={emptyMessages && !hasTimeline && !activeCard ? "" : undefined}
             >
       {showWorkerNav && (
         <div className={styles.handoffBanner} data-worker-nav="">
@@ -5013,7 +5025,7 @@ export const ThreadView = memo(function ThreadView({
           if (openClickedImage(e.target)) e.preventDefault();
         }}
       >
-        {emptyMessages && !hasTimeline && (
+        {emptyMessages && !hasTimeline && !activeCard && (
           <div className={styles.heroDraft} data-draft-hero-title="">
             {project?.scratch ? (
               <>
@@ -5176,6 +5188,12 @@ export const ThreadView = memo(function ThreadView({
               entry.message.role === "event" &&
               retryEventId != null &&
               entry.message.id === retryEventId;
+            const configuration = configurations.byMessageId.get(entry.message.id);
+            const modelBoundary = configurations.boundaryByMessageId.get(entry.message.id);
+            // A queued/replayed run can start at this event. Even when its
+            // divider deduplicates, it still needs the shared run-header path.
+            const isConfigurationEvent =
+              entry.message.role === "event" && Boolean(entry.message.runConfiguration);
             const bar = barByMessageId.get(entry.message.id);
             const runHeader = headerByMessageId.get(entry.message.id);
             const runId = entry.message.runId;
@@ -5187,6 +5205,16 @@ export const ThreadView = memo(function ThreadView({
             if (focusHidden && !focusTurn) return null;
             return (
               <Fragment key={entry.message.id}>
+                {modelBoundary && (
+                  <section
+                    className={styles.sessionBoundary}
+                    data-message-id={isConfigurationEvent ? entry.message.id : undefined}
+                    role="separator"
+                    aria-label="Model and effort"
+                  >
+                    {runConfigurationLabel(modelBoundary)}
+                  </section>
+                )}
                 {runHeader && (
                   <RunHeaderRow
                     header={runHeader}
@@ -5212,7 +5240,7 @@ export const ThreadView = memo(function ThreadView({
                     }
                   />
                 )}
-                {!runCollapsed && !focusHidden && (
+                {!runCollapsed && !focusHidden && !isConfigurationEvent && (
                   <>
                     <div
                       data-message-id={entry.message.id}
@@ -5297,11 +5325,9 @@ export const ThreadView = memo(function ThreadView({
                           : undefined
                       }
                       onCancelConfirm={handleRewindCancel}
-                      metaAgent={detail?.thread.provider ?? null}
-                      metaModel={
-                        detail?.usage?.model ?? detail?.thread.model ?? null
-                      }
-                      metaEffort={detail?.thread.reasoningEffort ?? null}
+                      metaAgent={configuration?.provider ?? null}
+                      metaModel={configuration?.model ?? null}
+                      metaEffort={configuration?.reasoningEffort ?? null}
                       metaDuration={
                         entry.message.runId
                           ? (durationByRunId.get(entry.message.runId) ?? null)
@@ -5545,6 +5571,8 @@ export const ThreadView = memo(function ThreadView({
             onRespond={onRespondPermission}
           />
         ) : null}
+
+        {workerApprovals && <WorkerApprovals key={`${thread.host?.key ?? ""}:${thread.projectId}:${thread.id}`} parent={thread} {...workerApprovals} />}
 
         {queuedPrompt != null && (
           <div

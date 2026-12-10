@@ -1776,7 +1776,18 @@ export interface AttachmentInfo {
 /** Per-thread inbound policy for cross-thread messages (issue #551). */
 export type CrossThreadInbound = "accept" | "queue-only" | "refuse";
 
+/** Immutable dispatch settings for a run, or an explicit in-session model switch.
+ * Null model/effort means the provider default, whose exact value is unknown.
+ */
+export interface RunConfiguration {
+  provider: string;
+  model: string | null;
+  reasoningEffort: string | null;
+}
+
 export interface ChatMessage {
+  /** Dispatch/switch boundary on events; immutable attribution on assistant output. */
+  runConfiguration?: RunConfiguration;
   /** Persistent divider marking a new provider conversation. */
   sessionBoundary?: boolean;
   id: string;
@@ -5944,6 +5955,8 @@ export interface SpeechStatus {
   /** Authoritative selected local download, including its exact size. */
   model?: { id: string; label: string; bytes: number };
   language?: string;
+  /** External paths remain private to the main process. */
+  modelLocation?: { source: "internal" | "external"; filename?: string; verifying?: boolean };
   /** Blocks local capture/download; cloud remains independently available. */
   localError?: string;
   download?: { bytesReceived: number; bytesTotal: number };
@@ -6588,11 +6601,14 @@ export interface CoderApi {
      */
     /**
      * Approval inbox (#291): every pending prompt across all non-archived
-     * threads, oldest run first. Answer each via respondPermission.
+     * threads, oldest run first. A worker scope (#1931) reads only that
+     * child's requests and routes to its computer. Answer via respondPermission.
      */
-    pendingApprovals(): Promise<PendingApprovalInfo[]>;
+    pendingApprovals(input?: { threadId: string; onHost?: string }): Promise<PendingApprovalInfo[]>;
     respondPermission(input: {
       threadId: string;
+      /** Explicit computer for a worker approval shown on its parent's thread. */
+      onHost?: string;
       requestId: string;
       decision: PermissionDecision;
       /**
@@ -8301,6 +8317,10 @@ export interface CoderApi {
     status(): Promise<SpeechStatus>;
     /** User-approved model download; progress arrives on speech:changed. */
     download(input?: { modelId: string }): Promise<void>;
+    /** Desktop picker; verify and reuse the exact catalog model read-only. */
+    chooseModelFolder(input: { modelId: string }): Promise<SpeechStatus | null>;
+    /** Forget the external reference; never delete the external model. */
+    resetModelLocation(input: { modelId: string }): Promise<SpeechStatus>;
     /** One app-wide realtime session. Returns an opaque session id. */
     start(): Promise<{ sessionId: string }>;
     /**
