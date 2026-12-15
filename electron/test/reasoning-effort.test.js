@@ -133,6 +133,7 @@ describe("reasoning effort: provider modelInfo + efforts", () => {
       "xhigh",
       "max",
       "ultra",
+      "persistent",
     ]);
     assert.deepEqual(byId.grok.efforts, ["low", "medium", "high", "xhigh"]);
     assert.deepEqual(byId.opencode.efforts, []);
@@ -197,6 +198,8 @@ describe("reasoning effort: provider modelInfo + efforts", () => {
       "max",
       "ultra",
     ]);
+    assert.ok(honouredEfforts(codex, "gpt-6.3-astra").includes("persistent"));
+    assert.equal(honouredEfforts(codex, "gpt-6.2-sol").includes("persistent"), false);
     assert.ok(honouredEfforts(codex, "gpt-5.6-sol").includes("ultra"));
     assert.ok(honouredEfforts(codex, "gpt-5.6-terra").includes("ultra"));
     assert.equal(honouredEfforts(codex, "gpt-5.6-luna").includes("ultra"), false);

@@ -92,9 +92,14 @@ describe("providers registry", () => {
     assert.ok(codex.models.includes("gpt-5.3-codex-spark"));
     assert.equal(codex.models.includes("gpt-5.4-mini"), false);
     assert.ok(codex.models.length >= 5);
-    // GPT-6.2 Sol is Codex 0.170's default (priority 1) and ours; Astra
-    // follows. Both need CLI 0.166+.
-    assert.deepEqual(codex.models.slice(0, 3), ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
+    // GPT-6.3 Astra is Codex 0.177.3's priority 1 and ours; 6.2 Sol / Astra
+    // follow (CLI 0.166+), then 6.1 Terra.
+    assert.deepEqual(codex.models.slice(0, 5), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol"]);
+    const astra63 = codex.modelInfo.find((m) => m.id === "gpt-6.3-astra");
+    assert.equal(astra63.recommended, true);
+    assert.equal(astra63.contextTokens, 272_000);
+    assert.ok(astra63.efforts.includes("persistent"));
+    assert.deepEqual(astra63.inputModalities, ["text", "image"]);
     for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
       const m = codex.modelInfo.find((x) => x.id === id);
       assert.equal(m.minCli, "0.166.0");
@@ -103,7 +108,7 @@ describe("providers registry", () => {
       assert.equal(m.fast, true);
     }
     const sol62 = codex.modelInfo.find((m) => m.id === "gpt-6.2-sol");
-    assert.equal(sol62.recommended, true);
+    assert.equal(sol62.recommended, undefined);
     assert.equal(sol62.contextTokens, 500_000);
     assert.equal(codex.modelInfo.find((m) => m.id === "gpt-6.2-astra").contextTokens, 272_000);
     const sol61 = codex.modelInfo.find((m) => m.id === "gpt-6.1-sol");
@@ -123,7 +128,7 @@ describe("providers registry", () => {
     const grok = getProvider("grok");
     assert.equal(grok.kind, "claude-stream");
     assert.equal(grok.supportsResume, true);
-    assert.deepEqual(grok.models, ["grok-4.7", "grok-4.6", "grok-4.5"]);
+    assert.deepEqual(grok.models, ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"]);
 
     const opencode = getProvider("opencode");
     assert.equal(opencode.kind, "opencode-json");
@@ -252,7 +257,9 @@ describe("providers registry", () => {
       "Spark input_modalities are text-only (#1167)",
     );
     for (const id of [
+      "gpt-6.3-astra",
       "gpt-6.2-sol",
+      "gpt-6.1-terra",
       "gpt-6.2-astra",
       "gpt-6-astra",
       "gpt-6-sol",
