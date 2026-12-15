@@ -477,6 +477,7 @@ export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   xhigh: "Extra high",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
   ultracode: "Ultracode",
 };
 
@@ -486,6 +487,7 @@ export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
  */
 export const EFFORT_HINTS: Partial<Record<ReasoningEffort, string>> = {
   ultra: "parallel subagents, not just more thinking",
+  persistent: "keeps working on long-running tasks (up to 24h)",
   ultracode: "xhigh plus workflow orchestration, this session",
 };
 

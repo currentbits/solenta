@@ -3624,6 +3624,7 @@ export type ReasoningEffort =
   | "xhigh"
   | "max"
   | "ultra"
+  | "persistent"
   | "ultracode";
 
 /** Union of every CLI token we persist. The picker renders ProviderInfo /
@@ -3635,6 +3636,7 @@ export const REASONING_EFFORTS: ReasoningEffort[] = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
   "ultracode",
 ];
 

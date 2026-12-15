@@ -36,6 +36,7 @@ const REASONING_EFFORTS = new Set([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
   "ultracode",
 ]);
 
@@ -84,7 +85,7 @@ function parseAgentProfile(item, strict) {
   if (strict && rec.ultracode === true && !eligible) return fail("Ultracode requires an xhigh-capable Claude model");
   if (effort !== null && !REASONING_EFFORTS.has(effort)) {
     return fail(
-      "agentProfiles entry reasoningEffort must be one of low, medium, high, xhigh, max, ultra, ultracode, or null",
+      "agentProfiles entry reasoningEffort must be one of low, medium, high, xhigh, max, ultra, persistent, ultracode, or null",
     );
   }
   if (effort !== null) {

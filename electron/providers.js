@@ -20,7 +20,8 @@ const { posixQuote } = require("./ssh.js");
  *   No max.
  * - codex: no dedicated flag; config override `-c model_reasoning_effort=<level>`.
  *   Astra/Sol/Terra: low|medium|high|xhigh|max|ultra (ultra = parallel
- *   subagents). Luna: through max, no ultra. gpt-5.5 / spark:
+ *   subagents). GPT-6.3-Astra adds persistent (codex 0.177.3 cache: "Keep
+ *   working on long-running tasks"). Luna: through max, no ultra. gpt-5.5 / spark:
  *   low|medium|high|xhigh (no max, no ultra). Live web search is
  *   `-c web_search=live` (issue #799; `--search` after exec is rejected),
  *   gated by thread.webSearch (issue #174).
@@ -78,7 +79,7 @@ const { posixQuote } = require("./ssh.js");
  *   Codex: app-server thread/resume + turn/start take `model` per turn.
  * @property {string[]} models
  * @property {ModelInfo[]} modelInfo
- * @property {Array<"low"|"medium"|"high"|"xhigh"|"max"|"ultra"|"ultracode">} efforts
+ * @property {Array<"low"|"medium"|"high"|"xhigh"|"max"|"ultra"|"persistent"|"ultracode">} efforts
  * @property {"env"} [effortVia] - efforts applied outside argv (kimi:
  *   kimiEffortEnv in kimi.js); absent means buildArgs emits the flag
  * @property {boolean} [supportsSearch] - CLI accepts `-c web_search=live`
@@ -134,7 +135,7 @@ function maybeEmitEffort(allowed, reasoningEffort, emit) {
 }
 
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 /** Astra, Sol, Terra: full ladder including ultra (parallel subagents). */
 const CODEX_SOL_TERRA_EFFORTS = [
   "low",
@@ -144,6 +145,8 @@ const CODEX_SOL_TERRA_EFFORTS = [
   "max",
   "ultra",
 ];
+/** GPT-6.3-Astra adds `persistent` (long-running, 24h budget) above ultra. */
+const CODEX_ASTRA_63_EFFORTS = [...CODEX_SOL_TERRA_EFFORTS, "persistent"];
 const CODEX_LUNA_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_55_EFFORTS = ["low", "medium", "high", "xhigh"];
 const GROK_46_EFFORTS = ["low", "medium", "high", "xhigh"];
@@ -332,7 +335,7 @@ function opencodeAuto(permissionMode) {
  * to main, and installed apps apply it only when it beats their own rev
  * (electron/remoteCatalog.js, #1529).
  */
-const CATALOG_REV = 2;
+const CATALOG_REV = 3;
 
 /** @type {ProviderEntry[]} */
 const PROVIDERS = [
@@ -563,6 +566,8 @@ const PROVIDERS = [
     // Interactive app-server uses approvalPolicy on-request (#1208).
     // Do not flip exec AskForApproval to on-request: workflow / ask /
     // commitmsg stay runCodex exec --json with never-policy.
+    // 2026-12-15: codex 0.177.3 models_cache lists gpt-6.3-astra at
+    // priority 1 (recommended here) and adds gpt-6.1-terra.
     // GPT-6.2 Sol / Astra: bundled catalog in codex 0.170.0 (2026-11-18),
     // minimal_client_version 0.166.0. Sol is priority 1 and recommended;
     // GPT-6.1 Sol (DevDay 2026-09-29) drops to previous generation.
@@ -572,8 +577,10 @@ const PROVIDERS = [
     // are omitted. gpt-reserve / codex-auto-review are visibility=hide.
     // contextTokens are cache context_window (not max_context_window).
     models: [
+      "gpt-6.3-astra",
       "gpt-6.2-sol",
       "gpt-6.2-astra",
+      "gpt-6.1-terra",
       "gpt-6.1-sol",
       "gpt-6-astra",
       "gpt-6-sol",
@@ -587,11 +594,22 @@ const PROVIDERS = [
     ],
     modelInfo: [
       {
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3-Astra",
+        description: "Our most capable and intuitive model.",
+        vendor: "OpenAI",
+        recommended: true,
+        contextTokens: 272_000,
+        efforts: CODEX_ASTRA_63_EFFORTS.slice(),
+        // Cache also lists "audio"; Solenta only attaches text and images.
+        inputModalities: CODEX_TEXT_IMAGE.slice(),
+        fast: true,
+      },
+      {
         id: "gpt-6.2-sol",
         label: "GPT-6.2-Sol",
         description: "Fast, go-to model for coding and everyday work.",
         vendor: "OpenAI",
-        recommended: true,
         minCli: "0.166.0",
         contextTokens: 500_000,
         efforts: CODEX_SOL_TERRA_EFFORTS.slice(),
@@ -601,10 +619,20 @@ const PROVIDERS = [
       {
         id: "gpt-6.2-astra",
         label: "GPT-6.2-Astra",
-        description: "Our most capable model for complex coding and professional work.",
+        description: "Previous generation model for complex coding and professional work.",
         vendor: "OpenAI",
         minCli: "0.166.0",
         contextTokens: 272_000,
+        efforts: CODEX_SOL_TERRA_EFFORTS.slice(),
+        inputModalities: CODEX_TEXT_IMAGE.slice(),
+        fast: true,
+      },
+      {
+        id: "gpt-6.1-terra",
+        label: "GPT-6.1 Terra",
+        description: "Efficient model that excels at visual understanding and computer use.",
+        vendor: "OpenAI",
+        contextTokens: 500_000,
         efforts: CODEX_SOL_TERRA_EFFORTS.slice(),
         inputModalities: CODEX_TEXT_IMAGE.slice(),
         fast: true,
@@ -783,7 +811,8 @@ const PROVIDERS = [
     // Live `grok models` (1.0.5) + ~/.grok/models_cache.json. Ids, labels,
     // descriptions, context_window, and per-model reasoning_efforts copied
     // from the cache; 4.7 added from the 2026-09-22 cache.
-    models: ["grok-4.7", "grok-4.6", "grok-4.5"],
+    // 1.0.112 (2026-12-15): grok-4.7-build-fast (2x price) added.
+    models: ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
     modelInfo: [
       {
         id: "grok-4.7",
@@ -791,6 +820,14 @@ const PROVIDERS = [
         description: "SpaceXAI's latest frontier model",
         vendor: "xAI",
         recommended: true,
+        contextTokens: 500000,
+        efforts: GROK_46_EFFORTS.slice(),
+      },
+      {
+        id: "grok-4.7-build-fast",
+        label: "Grok 4.7 Fast",
+        description: "Fast variant. 2x the price.",
+        vendor: "xAI",
         contextTokens: 500000,
         efforts: GROK_46_EFFORTS.slice(),
       },
