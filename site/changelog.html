@@ -36,7 +36,7 @@
   <!-- Meterbird analytics, cookieless until the visitor allows it in the
        consent.js banner; replay only after "Allow". -->
   <script src="consent.js" defer></script>
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebPage","name":"Solenta changelog","url":"https://solenta.app/changelog.html","dateModified":"2026-11-28","about":{"@type":"SoftwareApplication","name":"Solenta","url":"https://solenta.app/","softwareVersion":"0.30.0","datePublished":"2026-11-28"},"publisher":{"@id":"https://solenta.app/#org"},"breadcrumb":{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Solenta","item":"https://solenta.app/"},{"@type":"ListItem","position":2,"name":"Changelog","item":"https://solenta.app/changelog.html"}]}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebPage","name":"Solenta changelog","url":"https://solenta.app/changelog.html","dateModified":"2026-12-18","about":{"@type":"SoftwareApplication","name":"Solenta","url":"https://solenta.app/","softwareVersion":"0.31.0","datePublished":"2026-12-18"},"publisher":{"@id":"https://solenta.app/#org"},"breadcrumb":{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Solenta","item":"https://solenta.app/"},{"@type":"ListItem","position":2,"name":"Changelog","item":"https://solenta.app/changelog.html"}]}}</script>
 </head>
 <body>
 
@@ -65,6 +65,20 @@
       <p class="lede">
         Every notable change to Solenta, newest first.
       </p>
+
+      <h2 id="v0-31-0">0.31.0 <small>2026-12-18</small></h2>
+      <h3>Added</h3>
+      <ul>
+        <li><strong><a href="docs/orchestration">Approve worker tools from the parent</a>.</strong> A worker's tool requests show up in the parent thread with Accept, Deny, command editing and Always allow. Each card names the worker, project and computer, with Open worker one click away.</li>
+        <li><strong>Model and effort history.</strong> The conversation marks every model or reasoning-effort change, and each reply keeps the model and effort that actually wrote it, also after a reload.</li>
+        <li><strong>New models.</strong> GPT-6.3-Astra is the recommended Codex model, with a new Persistent effort for long-running tasks. GPT-6.1 Terra for Codex and Grok 4.7 Fast for Grok.</li>
+        <li><strong>Reuse a dictation model.</strong> Point dictation at a folder that already holds the model. Solenta checks its size and checksum instead of downloading it again.</li>
+      </ul>
+      <h3>Fixed</h3>
+      <ul>
+        <li><strong>Small windows.</strong> Main and detached windows shrink to 640×480, and Settings, drafts, approvals and toolbars stay usable at that size.</li>
+        <li><strong>Generated config files.</strong> Provider and connector config files are written in one step, so an agent never reads a half-written file.</li>
+      </ul>
 
       <h2 id="v0-30-0">0.30.0 <small>2026-11-28</small></h2>
       <h3>Added</h3>
