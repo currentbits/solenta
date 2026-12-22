@@ -64,19 +64,25 @@ describe("providers registry", () => {
     assert.equal(claude.supportsSteer, true);
     // #1521: current lineup first, previous generation kept for old threads.
     assert.deepEqual(claude.models.slice(0, 4), [
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5-2",
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-haiku-5-5",
     ]);
+    assert.ok(claude.models.includes("claude-opus-5-5"));
+    assert.ok(claude.models.includes("claude-sonnet-5-5"));
     assert.ok(claude.models.includes("claude-opus-5"));
     assert.ok(claude.models.includes("claude-fable-5-1"));
     assert.ok(claude.models.includes("claude-fable-5"));
     assert.ok(claude.models.includes("claude-haiku-4-5"));
     assert.deepEqual(
       claude.modelInfo.filter((m) => m.recommended).map((m) => m.id),
-      ["claude-opus-5-5"],
+      ["claude-opus-5-6"],
     );
+    // Catalog 2026-12-22: Opus 5.6 has no fast mode; Fable 5.2 does.
+    const info = (id) => claude.modelInfo.find((m) => m.id === id);
+    assert.equal(info("claude-opus-5-6").fast, undefined);
+    assert.equal(info("claude-fable-5-2").fast, true);
     const haiku55 = claude.modelInfo.find((m) => m.id === "claude-haiku-5-5");
     assert.ok(haiku55.efforts.includes("max"));
 
