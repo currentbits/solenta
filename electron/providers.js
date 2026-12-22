@@ -357,11 +357,15 @@ const PROVIDERS = [
     // sonnet-5-5 / haiku-5-5 but the API serves them. Previous-generation
     // ids stay for existing threads; the CLI lists them under "overflow".
     // Fable 5.2: https://code.claude.com/docs/en/model-config (CLI 2.1.321+).
+    // Opus 5.6 / Sonnet 5.6: CLI 2.1.355 catalog, 2026-12-22. Opus 5.6 has
+    // no fast_mode there; Opus 5.5 and Fable 5.2 do.
     models: [
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5-2",
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-haiku-5-5",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
       "claude-fable-5-1",
       "claude-fable-5",
       "claude-opus-5",
@@ -370,14 +374,13 @@ const PROVIDERS = [
     ],
     modelInfo: [
       {
-        id: "claude-opus-5-5",
-        label: "Opus 5.5",
+        id: "claude-opus-5-6",
+        label: "Opus 5.6",
         description: "Best for hard multi-step work",
         vendor: "Anthropic",
         recommended: true,
         contextTokens: 1_000_000,
         efforts: CLAUDE_EFFORTS.slice(),
-        fast: true,
       },
       {
         id: "claude-fable-5-2",
@@ -389,8 +392,8 @@ const PROVIDERS = [
         fast: true,
       },
       {
-        id: "claude-sonnet-5-5",
-        label: "Sonnet 5.5",
+        id: "claude-sonnet-5-6",
+        label: "Sonnet 5.6",
         description: "Balanced quality and speed",
         vendor: "Anthropic",
         contextTokens: 1_000_000,
@@ -400,6 +403,23 @@ const PROVIDERS = [
         id: "claude-haiku-5-5",
         label: "Haiku 5.5",
         description: "Cheapest and fastest replies",
+        vendor: "Anthropic",
+        contextTokens: 1_000_000,
+        efforts: CLAUDE_EFFORTS.slice(),
+      },
+      {
+        id: "claude-opus-5-5",
+        label: "Opus 5.5",
+        description: "Previous generation Opus.",
+        vendor: "Anthropic",
+        contextTokens: 1_000_000,
+        efforts: CLAUDE_EFFORTS.slice(),
+        fast: true,
+      },
+      {
+        id: "claude-sonnet-5-5",
+        label: "Sonnet 5.5",
+        description: "Previous generation Sonnet.",
         vendor: "Anthropic",
         contextTokens: 1_000_000,
         efforts: CLAUDE_EFFORTS.slice(),
